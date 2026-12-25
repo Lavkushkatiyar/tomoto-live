@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -8,6 +9,11 @@ class Settings(BaseSettings):
     app_name: str = "Tomato Live"
     app_env: Literal["development", "testing", "production"] = "development"
     database_url: str = "database_url"
+    jwt_secret: SecretStr = Field(
+        default=SecretStr("development-only-change-me"), min_length=3
+    )
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_expiration_minutes: int = Field(default=60, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=".env",
