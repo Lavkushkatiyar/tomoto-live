@@ -1,12 +1,36 @@
-from fastapi import FastAPI
+import logging
+
+from fastapi import FastAPI, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
+from app.db.session import SessionLocal
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
-app = FastAPI(title=settings.app_name)
+
+app = FastAPI(
+    title=settings.app_name,
+)
 
 
 @app.get("/health", tags=["Health"])
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/health/ready", tags=["Health"])
+async def readiness_check() -> dict[str, str]:
+    try:
+        async with SessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        logger.exception("Database readiness check failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        ) from exc
+
+    return {"status": "ready"}
