@@ -6,6 +6,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
+from app.modules.auth.router import router as auth_router
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -14,6 +15,7 @@ settings = get_settings()
 app = FastAPI(
     title=settings.app_name,
 )
+app.include_router(auth_router)
 
 
 @app.get("/health", tags=["Health"])
