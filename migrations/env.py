@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
 from app.db.session import Base
+from app.modules.auth.models import User as User
 
 config = context.config
 settings = get_settings()
