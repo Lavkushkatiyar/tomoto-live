@@ -10,7 +10,6 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy import inspect
 
 # revision identifiers, used by Alembic.
 revision: str = "7a1d9e6c4b20"
@@ -22,71 +21,61 @@ OLD_CONSTRAINT = "uq_orders_idempotency_request_hash"
 NEW_CONSTRAINT = "uq_orders_customer_idempotency_key"
 
 
-def _unique_constraint_names() -> set[str]:
-    return {
-        constraint["name"]
-        for constraint in inspect(op.get_bind()).get_unique_constraints("orders")
-        if constraint["name"] is not None
-    }
-
-
 def upgrade() -> None:
     """Replace the global key/hash uniqueness rule with customer/key uniqueness."""
-    connection = op.get_bind()
-    duplicate = connection.execute(
+    op.execute(
         sa.text(
             """
-            SELECT 1
-            FROM orders
-            GROUP BY customer_id, idempotency_key
-            HAVING count(*) > 1
-            LIMIT 1
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1
+                    FROM orders
+                    GROUP BY customer_id, idempotency_key
+                    HAVING count(*) > 1
+                ) THEN
+                    RAISE EXCEPTION
+                        'Cannot add uq_orders_customer_idempotency_key: '
+                        'duplicate (customer_id, idempotency_key) pairs exist';
+                END IF;
+            END;
+            $$
             """
         )
-    ).first()
-    if duplicate is not None:
-        raise RuntimeError(
-            "Cannot add uq_orders_customer_idempotency_key: duplicate "
-            "(customer_id, idempotency_key) pairs already exist in orders"
-        )
-
-    constraint_names = _unique_constraint_names()
-    if OLD_CONSTRAINT in constraint_names:
-        op.drop_constraint(OLD_CONSTRAINT, "orders", type_="unique")
-    if NEW_CONSTRAINT not in constraint_names:
-        op.create_unique_constraint(
-            NEW_CONSTRAINT,
-            "orders",
-            ["customer_id", "idempotency_key"],
-        )
+    )
+    op.drop_constraint(OLD_CONSTRAINT, "orders", type_="unique")
+    op.create_unique_constraint(
+        NEW_CONSTRAINT,
+        "orders",
+        ["customer_id", "idempotency_key"],
+    )
 
 
 def downgrade() -> None:
     """Restore the prior key/hash uniqueness rule without changing row data."""
-    connection = op.get_bind()
-    duplicate = connection.execute(
+    op.execute(
         sa.text(
             """
-            SELECT 1
-            FROM orders
-            GROUP BY idempotency_key, request_hash
-            HAVING count(*) > 1
-            LIMIT 1
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1
+                    FROM orders
+                    GROUP BY idempotency_key, request_hash
+                    HAVING count(*) > 1
+                ) THEN
+                    RAISE EXCEPTION
+                        'Cannot restore uq_orders_idempotency_request_hash: '
+                        'duplicate (idempotency_key, request_hash) pairs exist';
+                END IF;
+            END;
+            $$
             """
         )
-    ).first()
-    if duplicate is not None:
-        raise RuntimeError(
-            "Cannot restore uq_orders_idempotency_request_hash: duplicate "
-            "(idempotency_key, request_hash) pairs now exist in orders"
-        )
-
-    constraint_names = _unique_constraint_names()
-    if NEW_CONSTRAINT in constraint_names:
-        op.drop_constraint(NEW_CONSTRAINT, "orders", type_="unique")
-    if OLD_CONSTRAINT not in constraint_names:
-        op.create_unique_constraint(
-            OLD_CONSTRAINT,
-            "orders",
-            ["idempotency_key", "request_hash"],
-        )
+    )
+    op.drop_constraint(NEW_CONSTRAINT, "orders", type_="unique")
+    op.create_unique_constraint(
+        OLD_CONSTRAINT,
+        "orders",
+        ["idempotency_key", "request_hash"],
+    )
