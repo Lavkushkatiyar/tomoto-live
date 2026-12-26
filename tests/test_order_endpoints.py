@@ -1,0 +1,159 @@
+from collections.abc import Iterator
+from decimal import Decimal
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.core.exceptions import register_exception_handlers
+from app.db.session import get_db
+from app.modules.auth.enums import UserRole
+from app.modules.auth.models import User
+from app.modules.auth.security import create_access_token
+from app.modules.orders.enums import OrderStatus, PaymentStatus
+from app.modules.orders.router import router
+from app.modules.orders.schemas import OrderResponse
+
+
+@pytest.fixture
+def orders_app() -> Iterator[FastAPI]:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(router)
+
+    db = AsyncMock()
+    app.state.db = db
+    app.dependency_overrides[get_db] = lambda: db
+
+    yield app
+
+    app.dependency_overrides.clear()
+
+
+def test_create_order_endpoint_returns_created_order(
+    orders_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    customer = User(
+        id=uuid4(),
+        email="customer@example.com",
+        password_hash="unused",
+        role=UserRole.CUSTOMER,
+        is_active=True,
+    )
+    orders_app.state.db.get.return_value = customer
+    order_response = OrderResponse(
+        id=uuid4(),
+        status=OrderStatus.PLACED,
+        total=Decimal("24.50"),
+        payment_status=PaymentStatus.PENDING,
+    )
+    create_order = AsyncMock(return_value=order_response)
+    monkeypatch.setattr("app.modules.orders.router.create_order", create_order)
+    payload = {
+        "restaurant_id": str(uuid4()),
+        "total": "24.50",
+        "delivery_latitude": 12.9352,
+        "delivery_longitude": 77.6245,
+    }
+    token = create_access_token(customer.id, customer.role)
+
+    with TestClient(orders_app) as client:
+        response = client.post(
+            "/api/orders",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 201
+    assert response.json() == {
+        "id": str(order_response.id),
+        "status": "PLACED",
+        "total": 24.5,
+        "payment_status": "PENDING",
+    }
+    create_order.assert_awaited_once()
+    assert create_order.await_args is not None
+    assert create_order.await_args.args[0] is orders_app.state.db
+    assert create_order.await_args.args[1] == customer.id
+    assert create_order.await_args.args[2].restaurant_id == UUID(
+        payload["restaurant_id"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "expected_status"),
+    [
+        (None, 401),
+        (UserRole.RIDER, 403),
+    ],
+)
+def test_create_order_endpoint_requires_customer_role(
+    orders_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    role: UserRole | None,
+    expected_status: int,
+) -> None:
+    create_order = AsyncMock()
+    monkeypatch.setattr("app.modules.orders.router.create_order", create_order)
+    headers: dict[str, str] = {}
+
+    if role is not None:
+        user = User(
+            id=uuid4(),
+            email="rider@example.com",
+            password_hash="unused",
+            role=role,
+            is_active=True,
+        )
+        orders_app.state.db.get.return_value = user
+        headers["Authorization"] = f"Bearer {create_access_token(user.id, role)}"
+
+    with TestClient(orders_app) as client:
+        response = client.post(
+            "/api/orders",
+            json={
+                "restaurant_id": str(uuid4()),
+                "total": "24.50",
+                "delivery_latitude": 12.9352,
+                "delivery_longitude": 77.6245,
+            },
+            headers=headers,
+        )
+
+    assert response.status_code == expected_status
+    create_order.assert_not_awaited()
+
+
+def test_create_order_endpoint_validates_order_payload(
+    orders_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    customer = User(
+        id=uuid4(),
+        email="customer@example.com",
+        password_hash="unused",
+        role=UserRole.CUSTOMER,
+        is_active=True,
+    )
+    orders_app.state.db.get.return_value = customer
+    create_order = AsyncMock()
+    monkeypatch.setattr("app.modules.orders.router.create_order", create_order)
+    token = create_access_token(customer.id, customer.role)
+
+    with TestClient(orders_app) as client:
+        response = client.post(
+            "/api/orders",
+            json={
+                "restaurant_id": str(uuid4()),
+                "total": "0",
+                "delivery_latitude": 95,
+                "delivery_longitude": 200,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 422
+    assert create_order.await_count == 0
