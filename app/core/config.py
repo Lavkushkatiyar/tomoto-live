@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_expiration_minutes: int = Field(default=60, gt=0)
     enable_eval_hooks: bool = False
-
+    payment_webhook_secret: SecretStr | None = None
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
