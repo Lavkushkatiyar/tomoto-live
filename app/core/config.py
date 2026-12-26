@@ -8,7 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "Tomato Live"
     app_env: Literal["development", "testing", "production"] = "development"
-    database_url: str = "database_url"
+    database_url: str = (
+        "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/tomato_live"
+    )
     jwt_secret: SecretStr = Field(
         default=SecretStr("development-only-change-me"), min_length=3
     )
