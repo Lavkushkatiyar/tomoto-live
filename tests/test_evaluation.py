@@ -27,6 +27,9 @@ def evaluation_app() -> Iterator[FastAPI]:
     db = AsyncMock(spec=AsyncSession)
     app.state.db = db
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        enable_eval_hooks=False,
+    )
 
     yield app
 
