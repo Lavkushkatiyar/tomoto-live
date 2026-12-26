@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
@@ -7,11 +8,18 @@ from fastapi import status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
+from app.modules.auth.enums import UserRole
+from app.modules.auth.models import User
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.models import Order
-from app.modules.orders.schemas import OrderCreateRequest
-from app.modules.orders.service import create_order, generate_request_hash
+from app.modules.orders.schemas import OrderCreateRequest, OrderDetailResponse
+from app.modules.orders.service import (
+    create_order,
+    generate_request_hash,
+    get_order,
+)
 from app.modules.restaurants.models import Restaurant
+from app.modules.riders.models import Rider
 
 
 def create_order_request(restaurant_id: UUID) -> OrderCreateRequest:
@@ -32,11 +40,14 @@ def create_order_result(order: Order | None) -> MagicMock:
 def build_order(
     customer_id: UUID,
     request: OrderCreateRequest,
+    rider_id: UUID | None = None,
 ) -> Order:
+    now = datetime.now(UTC)
     return Order(
         id=uuid4(),
         customer_id=customer_id,
         restaurant_id=request.restaurant_id,
+        rider_id=rider_id,
         total=request.total,
         delivery_latitude=request.delivery_latitude,
         delivery_longitude=request.delivery_longitude,
@@ -44,6 +55,8 @@ def build_order(
         payment_status=PaymentStatus.PENDING,
         idempotency_key="test-key",
         request_hash=generate_request_hash(request),
+        created_at=now,
+        updated_at=now,
     )
 
 
@@ -199,3 +212,178 @@ def test_equivalent_monetary_values_generate_same_hash() -> None:
     equivalent_request = request.model_copy(update={"total": Decimal("24.5")})
 
     assert generate_request_hash(request) == generate_request_hash(equivalent_request)
+
+
+def make_user(role: UserRole) -> User:
+    return User(
+        id=uuid4(),
+        email=f"{role.value}-{uuid4()}@example.com",
+        password_hash="unused",
+        role=role,
+        is_active=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_customer_can_read_their_own_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    customer = make_user(UserRole.CUSTOMER)
+    order = build_order(customer.id, create_order_request(uuid4()))
+    db.get.return_value = order
+
+    response = await get_order(db, order.id, customer)
+
+    assert isinstance(response, OrderDetailResponse)
+    assert response.id == order.id
+    assert response.customer_id == customer.id
+    db.get.assert_awaited_once_with(Order, order.id)
+
+
+@pytest.mark.asyncio
+async def test_customer_cannot_read_another_customers_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    customer = make_user(UserRole.CUSTOMER)
+    db.get.return_value = order
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, customer)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+    assert error.value.code == "FORBIDDEN"
+    db.get.assert_awaited_once_with(Order, order.id)
+
+
+@pytest.mark.asyncio
+async def test_restaurant_owner_can_read_orders_for_their_restaurant() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    restaurant_owner = make_user(UserRole.RESTAURANT)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    restaurant = Restaurant(id=order.restaurant_id, user_id=restaurant_owner.id)
+    db.get.side_effect = [order, restaurant]
+
+    response = await get_order(db, order.id, restaurant_owner)
+
+    assert response.id == order.id
+    db.get.assert_any_await(Order, order.id)
+    db.get.assert_any_await(Restaurant, order.restaurant_id)
+    assert db.get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_other_restaurant_owner_cannot_read_the_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    restaurant_owner = make_user(UserRole.RESTAURANT)
+    restaurant = Restaurant(id=order.restaurant_id, user_id=uuid4())
+    db.get.side_effect = [order, restaurant]
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, restaurant_owner)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+    assert error.value.code == "FORBIDDEN"
+    assert db.get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_restaurant_owner_cannot_read_order_when_profile_is_missing() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    restaurant_owner = make_user(UserRole.RESTAURANT)
+    db.get.side_effect = [order, None]
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, restaurant_owner)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.asyncio
+async def test_assigned_rider_can_read_their_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    rider_user = make_user(UserRole.RIDER)
+    rider_id = uuid4()
+    order = build_order(uuid4(), create_order_request(uuid4()), rider_id)
+    rider = Rider(id=rider_id, user_id=rider_user.id, capacity=2)
+    db.get.side_effect = [order, rider]
+
+    response = await get_order(db, order.id, rider_user)
+
+    assert response.id == order.id
+    db.get.assert_any_await(Order, order.id)
+    db.get.assert_any_await(Rider, rider_id)
+    assert db.get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_different_rider_cannot_read_assigned_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    rider_user = make_user(UserRole.RIDER)
+    rider_id = uuid4()
+    order = build_order(uuid4(), create_order_request(uuid4()), rider_id)
+    rider = Rider(id=rider_id, user_id=uuid4(), capacity=2)
+    db.get.side_effect = [order, rider]
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, rider_user)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+    assert error.value.code == "FORBIDDEN"
+    db.get.assert_any_await(Rider, rider_id)
+
+
+@pytest.mark.asyncio
+async def test_unassigned_rider_cannot_read_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    rider_user = make_user(UserRole.RIDER)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    db.get.return_value = order
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, rider_user)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+    db.get.assert_awaited_once_with(Order, order.id)
+
+
+@pytest.mark.asyncio
+async def test_rider_cannot_read_order_when_rider_profile_is_missing() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    rider_user = make_user(UserRole.RIDER)
+    rider_id = uuid4()
+    order = build_order(uuid4(), create_order_request(uuid4()), rider_id)
+    db.get.side_effect = [order, None]
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order.id, rider_user)
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.asyncio
+async def test_admin_can_read_any_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    admin = make_user(UserRole.ADMIN)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    db.get.return_value = order
+
+    response = await get_order(db, order.id, admin)
+
+    assert response.id == order.id
+    db.get.assert_awaited_once_with(Order, order.id)
+
+
+@pytest.mark.asyncio
+async def test_read_order_returns_not_found_for_unknown_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    user = make_user(UserRole.CUSTOMER)
+    db.get.return_value = None
+    order_id = uuid4()
+
+    with pytest.raises(APIError) as error:
+        await get_order(db, order_id, user)
+
+    assert error.value.status_code == status.HTTP_404_NOT_FOUND
+    assert error.value.code == "ORDER_NOT_FOUND"
+    db.get.assert_awaited_once_with(Order, order_id)
