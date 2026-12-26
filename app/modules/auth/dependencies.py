@@ -1,10 +1,13 @@
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import APIError
 from app.db.session import get_db
+from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.auth.security import InvalidTokenError, decode_access_token
 
@@ -47,6 +50,22 @@ async def get_current_user(
         raise authentication_error()
 
     return user
+
+
+def require_roles(
+    *allowed_roles: UserRole,
+) -> Callable[[User], Awaitable[User]]:
+    async def authorize(user: CurrentUser) -> User:
+        if user.role not in allowed_roles:
+            raise APIError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="FORBIDDEN",
+                message="Insufficient permissions",
+            )
+
+        return user
+
+    return authorize
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
