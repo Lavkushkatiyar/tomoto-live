@@ -41,3 +41,7 @@ class OrderDetailResponse(OrderResponse):
     delivery_longitude: float
     created_at: datetime
     updated_at: datetime
+
+
+class OrderStatusUpdateRequest(BaseModel):
+    status: OrderStatus
