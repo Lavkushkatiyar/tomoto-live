@@ -14,8 +14,9 @@ from app.modules.orders.schemas import (
     OrderCreateRequest,
     OrderDetailResponse,
     OrderResponse,
+    OrderStatusUpdateRequest,
 )
-from app.modules.orders.service import create_order, get_order
+from app.modules.orders.service import create_order, get_order, update_order_status
 
 router = APIRouter(
     prefix="/api/orders",
@@ -70,4 +71,23 @@ async def retrieve_order(
         db=db,
         order_id=order_id,
         user=user,
+    )
+
+
+@router.post(
+    "/{order_id}/status",
+    response_model=OrderDetailResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def change_order_status(
+    order_id: UUID,
+    request: OrderStatusUpdateRequest,
+    user: CurrentUser,
+    db: DatabaseSession,
+) -> OrderDetailResponse:
+    return await update_order_status(
+        db=db,
+        order_id=order_id,
+        user=user,
+        request=request,
     )
