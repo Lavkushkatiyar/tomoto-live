@@ -9,6 +9,8 @@ from app.core.config import get_settings
 from app.db.session import Base
 from app.modules.auth.models import User as User
 from app.modules.orders.models import Order as Order
+from app.modules.payments.models import Payment as Payment
+from app.modules.payments.models import PaymentEvent as PaymentEvent
 from app.modules.restaurants.models import Restaurant as Restaurant
 from app.modules.riders.models import Rider as Rider
 

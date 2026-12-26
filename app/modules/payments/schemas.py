@@ -1,8 +1,9 @@
 from decimal import Decimal
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
+
+from app.modules.payments.enums import PaymentEventType
 
 
 class PaymentEventData(BaseModel):
@@ -16,5 +17,5 @@ class PaymentEventData(BaseModel):
 
 class PaymentWebhookRequest(BaseModel):
     id: str = Field(min_length=1, max_length=255)
-    type: Literal["payment.succeeded"]
+    type: PaymentEventType
     data: PaymentEventData
