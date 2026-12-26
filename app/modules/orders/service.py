@@ -8,12 +8,16 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
+from app.modules.auth.enums import UserRole
+from app.modules.auth.models import User
 from app.modules.orders.models import Order
 from app.modules.orders.schemas import (
     OrderCreateRequest,
+    OrderDetailResponse,
     OrderResponse,
 )
 from app.modules.restaurants.models import Restaurant
+from app.modules.riders.models import Rider
 
 
 def generate_request_hash(request: OrderCreateRequest) -> str:
@@ -125,3 +129,55 @@ async def get_existing_order(
 
     result = await db.execute(statement)
     return result.scalar_one_or_none()
+
+
+async def can_access_order(
+    db: AsyncSession,
+    order: Order,
+    user: User,
+) -> bool:
+    if user.role == UserRole.ADMIN:
+        return True
+
+    if user.role == UserRole.CUSTOMER:
+        return order.customer_id == user.id
+
+    if user.role == UserRole.RESTAURANT:
+        restaurant = await db.get(
+            Restaurant,
+            order.restaurant_id,
+        )
+        return restaurant is not None and restaurant.user_id == user.id
+
+    if user.role == UserRole.RIDER and order.rider_id is not None:
+        rider = await db.get(
+            Rider,
+            order.rider_id,
+        )
+        return rider is not None and rider.user_id == user.id
+
+    return False
+
+
+async def get_order(
+    db: AsyncSession,
+    order_id: UUID,
+    user: User,
+) -> OrderDetailResponse:
+    order = await db.get(Order, order_id)
+
+    if order is None:
+        raise APIError(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="ORDER_NOT_FOUND",
+            message="Order not found",
+        )
+
+    if not await can_access_order(db, order, user):
+        raise APIError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="FORBIDDEN",
+            message="You do not have access to this order",
+        )
+
+    return OrderDetailResponse.model_validate(order)
