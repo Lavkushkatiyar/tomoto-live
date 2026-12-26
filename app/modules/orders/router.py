@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, status
 
 from app.modules.auth.dependencies import (
     DatabaseSession,
@@ -23,6 +23,15 @@ CustomerUser = Annotated[
     User,
     Depends(require_roles(UserRole.CUSTOMER)),
 ]
+IdempotencyKey = Annotated[
+    str,
+    Header(
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        pattern=r"\S",
+    ),
+]
 
 
 @router.post(
@@ -34,5 +43,11 @@ async def place_order(
     request: OrderCreateRequest,
     customer: CustomerUser,
     db: DatabaseSession,
+    idempotency_key: IdempotencyKey,
 ) -> OrderResponse:
-    return await create_order(db, customer.id, request)
+    return await create_order(
+        db=db,
+        customer_id=customer.id,
+        request=request,
+        idempotency_key=idempotency_key,
+    )

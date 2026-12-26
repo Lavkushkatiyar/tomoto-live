@@ -37,9 +37,9 @@ class Order(Base):
             name="ck_orders_valid_longitude",
         ),
         UniqueConstraint(
+            "customer_id",
             "idempotency_key",
-            "request_hash",
-            name="uq_orders_idempotency_request_hash",
+            name="uq_orders_customer_idempotency_key",
         ),
     )
 
@@ -97,6 +97,16 @@ class Order(Base):
         nullable=False,
     )
 
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    request_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -107,14 +117,5 @@ class Order(Base):
         DateTime(timezone=True),
         server_default=func.now(),
         onupdate=func.now(),
-        nullable=False,
-    )
-    idempotency_key: Mapped[str] = mapped_column(
-        String(255),
-        nullable=False,
-    )
-
-    request_hash: Mapped[str] = mapped_column(
-        String(64),
         nullable=False,
     )

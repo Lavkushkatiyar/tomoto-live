@@ -1,6 +1,10 @@
+import hashlib
+import json
 from uuid import UUID
 
 from fastapi import status
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import APIError
@@ -12,12 +16,50 @@ from app.modules.orders.schemas import (
 from app.modules.restaurants.models import Restaurant
 
 
+def generate_request_hash(request: OrderCreateRequest) -> str:
+    payload = request.model_dump(mode="json")
+    payload["total"] = format(request.total, ".2f")
+
+    serialized_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+    return hashlib.sha256(serialized_payload.encode("utf-8")).hexdigest()
+
+
+def validate_request_hash(
+    order: Order,
+    request_hash: str,
+) -> None:
+    if order.request_hash != request_hash:
+        raise APIError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="IDEMPOTENCY_KEY_CONFLICT",
+            message="Idempotency key already used with a different payload",
+        )
+
+
 async def create_order(
     db: AsyncSession,
     customer_id: UUID,
     request: OrderCreateRequest,
+    idempotency_key: str,
 ) -> OrderResponse:
+    request_hash = generate_request_hash(request)
+
     try:
+        existing_order = await get_existing_order(
+            db,
+            customer_id,
+            idempotency_key,
+        )
+
+        if existing_order:
+            validate_request_hash(existing_order, request_hash)
+            return OrderResponse.model_validate(existing_order)
+
         restaurant = await db.get(
             Restaurant,
             request.restaurant_id,
@@ -29,19 +71,36 @@ async def create_order(
                 code="RESTAURANT_NOT_FOUND",
                 message="Restaurant not found",
             )
-
-        order = Order(
-            customer_id=customer_id,
-            restaurant_id=restaurant.id,
-            total=request.total,
-            delivery_latitude=request.delivery_latitude,
-            delivery_longitude=request.delivery_longitude,
+        statement = (
+            insert(Order)
+            .values(
+                customer_id=customer_id,
+                restaurant_id=restaurant.id,
+                total=request.total,
+                delivery_latitude=request.delivery_latitude,
+                delivery_longitude=request.delivery_longitude,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+            )
+            .on_conflict_do_nothing(
+                constraint="uq_orders_customer_idempotency_key",
+            )
+            .returning(Order)
         )
+        result = await db.execute(statement)
+        order = result.scalar_one_or_none()
 
-        db.add(order)
+        if order is None:
+            order = await get_existing_order(
+                db,
+                customer_id,
+                idempotency_key,
+            )
 
-        await db.flush()
-        await db.refresh(order)
+            if order is None:
+                raise RuntimeError("Order missing after idempotency conflict")
+
+            validate_request_hash(order, request_hash)
 
         response = OrderResponse.model_validate(order)
 
@@ -52,3 +111,17 @@ async def create_order(
     except Exception:
         await db.rollback()
         raise
+
+
+async def get_existing_order(
+    db: AsyncSession,
+    customer_id: UUID,
+    idempotency_key: str,
+) -> Order | None:
+    statement = select(Order).where(
+        Order.customer_id == customer_id,
+        Order.idempotency_key == idempotency_key,
+    )
+
+    result = await db.execute(statement)
+    return result.scalar_one_or_none()
