@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -30,3 +31,13 @@ class OrderResponse(BaseModel):
     @field_serializer("total", when_used="json")
     def serialize_total(self, value: Decimal) -> float:
         return float(value)
+
+
+class OrderDetailResponse(OrderResponse):
+    customer_id: UUID
+    restaurant_id: UUID
+    rider_id: UUID | None
+    delivery_latitude: float
+    delivery_longitude: float
+    created_at: datetime
+    updated_at: datetime

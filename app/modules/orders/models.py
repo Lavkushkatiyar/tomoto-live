@@ -9,6 +9,8 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Numeric,
+    String,
+    UniqueConstraint,
     Uuid,
     func,
 )
@@ -33,6 +35,11 @@ class Order(Base):
         CheckConstraint(
             "delivery_longitude BETWEEN -180 AND 180",
             name="ck_orders_valid_longitude",
+        ),
+        UniqueConstraint(
+            "customer_id",
+            "idempotency_key",
+            name="uq_orders_customer_idempotency_key",
         ),
     )
 
@@ -87,6 +94,16 @@ class Order(Base):
 
     delivery_longitude: Mapped[float] = mapped_column(
         Double,
+        nullable=False,
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    request_hash: Mapped[str] = mapped_column(
+        String(64),
         nullable=False,
     )
 

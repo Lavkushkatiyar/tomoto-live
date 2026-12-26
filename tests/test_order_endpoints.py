@@ -59,12 +59,16 @@ def test_create_order_endpoint_returns_created_order(
         "delivery_longitude": 77.6245,
     }
     token = create_access_token(customer.id, customer.role)
+    idempotency_key = "order-create-test-key"
 
     with TestClient(orders_app) as client:
         response = client.post(
             "/api/orders",
             json=payload,
-            headers={"Authorization": f"Bearer {token}"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Idempotency-Key": idempotency_key,
+            },
         )
 
     assert response.status_code == 201
@@ -76,11 +80,12 @@ def test_create_order_endpoint_returns_created_order(
     }
     create_order.assert_awaited_once()
     assert create_order.await_args is not None
-    assert create_order.await_args.args[0] is orders_app.state.db
-    assert create_order.await_args.args[1] == customer.id
-    assert create_order.await_args.args[2].restaurant_id == UUID(
+    assert create_order.await_args.kwargs["db"] is orders_app.state.db
+    assert create_order.await_args.kwargs["customer_id"] == customer.id
+    assert create_order.await_args.kwargs["request"].restaurant_id == UUID(
         payload["restaurant_id"]
     )
+    assert create_order.await_args.kwargs["idempotency_key"] == idempotency_key
 
 
 @pytest.mark.parametrize(
@@ -120,7 +125,7 @@ def test_create_order_endpoint_requires_customer_role(
                 "delivery_latitude": 12.9352,
                 "delivery_longitude": 77.6245,
             },
-            headers=headers,
+            headers={**headers, "Idempotency-Key": "order-role-test-key"},
         )
 
     assert response.status_code == expected_status
@@ -152,7 +157,10 @@ def test_create_order_endpoint_validates_order_payload(
                 "delivery_latitude": 95,
                 "delivery_longitude": 200,
             },
-            headers={"Authorization": f"Bearer {token}"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Idempotency-Key": "invalid-order-test-key",
+            },
         )
 
     assert response.status_code == 422
