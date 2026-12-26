@@ -18,6 +18,7 @@ dependencies = [
     "pwdlib[argon2]>=0.4.2",
     "pydantic-settings>=2.16.4",
     "pyjwt>=2.15.1",
+    "pytest-watch>=4.2.0",
     "redis>=8.2.1",
     "sqlalchemy>=2.1.10",
     "uvicorn[standard]>=0.58.0",
@@ -38,6 +39,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
+    "pytest-watch>=4.2.0",
     "ruff>=0.17.8",
 ]
 [tool.ruff]
@@ -71,4 +73,12 @@ venv = ".venv"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-ra"
+addopts = "-ra -v"
+
+[tool.pytest-watcher]
+now = false
+clear = true
+notify_on_failure = false
+delay = 0.2
+runner = "pytest"
+patterns = ["*.py"]
