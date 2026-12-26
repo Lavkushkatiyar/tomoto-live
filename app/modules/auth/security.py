@@ -38,7 +38,6 @@ def create_access_token(
         iat=int(now.timestamp()),
         exp=int((now + timedelta(minutes=settings.jwt_expiration_minutes)).timestamp()),
     )
-    print(payload.model_dump(mode="json"))
     return jwt.encode(
         payload.model_dump(mode="json"),
         settings.jwt_secret.get_secret_value(),
