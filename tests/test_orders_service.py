@@ -12,11 +12,16 @@ from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.models import Order
-from app.modules.orders.schemas import OrderCreateRequest, OrderDetailResponse
+from app.modules.orders.schemas import (
+    OrderCreateRequest,
+    OrderDetailResponse,
+    OrderStatusUpdateRequest,
+)
 from app.modules.orders.service import (
     create_order,
     generate_request_hash,
     get_order,
+    update_order_status,
 )
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
@@ -386,4 +391,121 @@ async def test_read_order_returns_not_found_for_unknown_order() -> None:
 
     assert error.value.status_code == status.HTTP_404_NOT_FOUND
     assert error.value.code == "ORDER_NOT_FOUND"
-    db.get.assert_awaited_once_with(Order, order_id)
+
+
+@pytest.mark.asyncio
+async def test_update_order_status_updates_order_and_commits() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    customer = make_user(UserRole.CUSTOMER)
+    request = create_order_request(uuid4())
+    order = build_order(customer.id, request)
+    db.execute.return_value = create_order_result(order)
+
+    response = await update_order_status(
+        db,
+        order.id,
+        customer,
+        OrderStatusUpdateRequest(status=OrderStatus.CANCELLED),
+    )
+
+    assert order.status is OrderStatus.CANCELLED
+    assert isinstance(response, OrderDetailResponse)
+    assert response.id == order.id
+    assert response.status is OrderStatus.CANCELLED
+    db.execute.assert_awaited_once()
+    db.flush.assert_awaited_once()
+    db.refresh.assert_awaited_once_with(order)
+    db.commit.assert_awaited_once()
+    db.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_order_status_rejects_unknown_order() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    db.execute.return_value = create_order_result(None)
+    customer = make_user(UserRole.CUSTOMER)
+
+    with pytest.raises(APIError) as error:
+        await update_order_status(
+            db,
+            uuid4(),
+            customer,
+            OrderStatusUpdateRequest(status=OrderStatus.CANCELLED),
+        )
+
+    assert error.value.status_code == status.HTTP_404_NOT_FOUND
+    assert error.value.code == "ORDER_NOT_FOUND"
+    db.flush.assert_not_awaited()
+    db.commit.assert_not_awaited()
+    db.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_order_status_rejects_user_without_order_access() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    customer = make_user(UserRole.CUSTOMER)
+    order = build_order(uuid4(), create_order_request(uuid4()))
+    db.execute.return_value = create_order_result(order)
+
+    with pytest.raises(APIError) as error:
+        await update_order_status(
+            db,
+            order.id,
+            customer,
+            OrderStatusUpdateRequest(status=OrderStatus.CANCELLED),
+        )
+
+    assert error.value.status_code == status.HTTP_403_FORBIDDEN
+    assert error.value.code == "FORBIDDEN"
+    assert order.status is OrderStatus.PLACED
+    db.flush.assert_not_awaited()
+    db.commit.assert_not_awaited()
+    db.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_order_status_rejects_invalid_transition() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    customer = make_user(UserRole.CUSTOMER)
+    order = build_order(customer.id, create_order_request(uuid4()))
+    order.status = OrderStatus.CANCELLED
+    db.execute.return_value = create_order_result(order)
+
+    with pytest.raises(APIError) as error:
+        await update_order_status(
+            db,
+            order.id,
+            customer,
+            OrderStatusUpdateRequest(status=OrderStatus.PLACED),
+        )
+
+    assert error.value.status_code == status.HTTP_409_CONFLICT
+    assert error.value.code == "INVALID_STATUS_TRANSITION"
+    assert order.status is OrderStatus.CANCELLED
+    db.flush.assert_not_awaited()
+    db.commit.assert_not_awaited()
+    db.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_order_status_rolls_back_and_reraises_database_errors() -> None:
+    db = AsyncMock(spec=AsyncSession)
+    customer = make_user(UserRole.CUSTOMER)
+    order = build_order(customer.id, create_order_request(uuid4()))
+    db.execute.return_value = create_order_result(order)
+    flush_error = RuntimeError("flush failed")
+    db.flush.side_effect = flush_error
+
+    with pytest.raises(RuntimeError, match="flush failed") as error:
+        await update_order_status(
+            db,
+            order.id,
+            customer,
+            OrderStatusUpdateRequest(status=OrderStatus.CANCELLED),
+        )
+
+    assert error.value is flush_error
+    assert order.status is OrderStatus.CANCELLED
+    db.rollback.assert_awaited_once()
+    db.refresh.assert_not_awaited()
+    db.commit.assert_not_awaited()

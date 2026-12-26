@@ -15,7 +15,9 @@ from app.modules.orders.schemas import (
     OrderCreateRequest,
     OrderDetailResponse,
     OrderResponse,
+    OrderStatusUpdateRequest,
 )
+from app.modules.orders.state_machine import validate_transition
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
 
@@ -181,3 +183,51 @@ async def get_order(
         )
 
     return OrderDetailResponse.model_validate(order)
+
+
+async def update_order_status(
+    db: AsyncSession,
+    order_id: UUID,
+    user: User,
+    request: OrderStatusUpdateRequest,
+) -> OrderDetailResponse:
+    try:
+        statement = select(Order).where(Order.id == order_id).with_for_update()
+
+        result = await db.execute(statement)
+        order = result.scalar_one_or_none()
+
+        if order is None:
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="ORDER_NOT_FOUND",
+                message="Order not found",
+            )
+
+        if not await can_access_order(db, order, user):
+            raise APIError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="FORBIDDEN",
+                message="You do not have access to this order",
+            )
+
+        validate_transition(
+            order=order,
+            new_status=request.status,
+            role=user.role,
+        )
+
+        order.status = request.status
+
+        await db.flush()
+        await db.refresh(order)
+
+        response = OrderDetailResponse.model_validate(order)
+
+        await db.commit()
+
+        return response
+
+    except Exception:
+        await db.rollback()
+        raise
