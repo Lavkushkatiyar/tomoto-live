@@ -1,47 +1,22 @@
 # Tomato Live
 
-**AccioJob Round 2 · Food delivery backend**
+Tomato Live is a food delivery backend that coordinates customers, restaurants and riders from payment through delivery. PostgreSQL protects rider assignments and capacity while Redis powers nearby rider discovery and live tracking.
 
-Tomato Live coordinates customers, restaurants and riders from payment through delivery. The central problem is assigning a ready order once while riders move, offers time out and clients retry. PostgreSQL protects assignments and capacity. Redis supplies nearby riders and live updates. Customers can follow deliveries and ask support what is holding up an order.
+[Deployed API](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/) · [Swagger UI](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/docs) · [OpenAPI schema](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/openapi.json) · [Readiness](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/health/ready)
 
-[Architecture](ARCHITECTURE.md) · [API reference and runnable demo](docs/API_REFERENCE.md) · [Northflank deployment](docs/DEPLOYMENT.md) · [Evaluator walkthrough](docs/WALKTHROUGH.md)
+## Features
 
-## Implementation status
+- **Accounts** use Argon2 password verification, JWTs, role checks and resource ownership checks.
+- **Orders** support customer-scoped idempotency and require successful payment before restaurant acceptance. Signed webhooks check timestamps and reject duplicate processing.
+- **Dispatch** finds nearby riders with fresh location reports, reserves capacity and retries expired offers. Riders have 30 seconds to accept.
+- **Tracking** streams order and location updates over Server-Sent Events (SSE) and estimates arrival from distance.
+- **Support** answers customer questions using read-only order tools and OpenRouter, with a rule-based fallback. Admins can filter orders by cause of delay.
 
-| Requirement | Repository evidence |
-|---|---|
-| M1 Authentication | Implemented · Argon2 password verification, HS256 JWTs, role and ownership checks, structured errors |
-| M2 Orders | Implemented · customer-scoped idempotency, payment gate and role-specific transitions |
-| M3 Rider locations | Implemented · Redis GEO, 60-second heartbeats and scheduled cleanup |
-| M4 Dispatch | Implemented · nearest eligible candidates, 30-second offers, capacity reservations, expiration and reconciliation |
-| M5 Tracking | Implemented · SSE snapshots, change events and distance-based ETA |
-| M6 Payments | Implemented · signed success events, timestamp checks and duplicate protection |
-| M7 Support | Implemented · OpenRouter tool calls, deterministic fallback and admin delay classification |
-| G1/G2 Engineering | Partial · tests, CI, Docker and deployment instructions present. No simulator found. Live deployment and results unverified. |
-
-## System at a glance
-
-```mermaid
-flowchart LR
-  Users[Clients and payment sender] --> API[FastAPI]
-  API -->|SSE| Users
-  API --> DB[(PostgreSQL)]
-  API <--> R[(Redis)]
-  Beat[Celery Beat] --> R
-  R <--> W[Celery worker]
-  W --> DB
-  API <-->|Support tools| AI[OpenRouter]
-```
+## Technology stack
 
 Python 3.12, FastAPI, Uvicorn and Pydantic serve HTTP. SQLAlchemy uses async psycopg sessions and Alembic migrations. Redis backs GEO, presence, Pub/Sub and Celery's broker and results. HTTPX connects to OpenRouter.
 
-| Path | Contents |
-|---|---|
-| [app/main.py](app/main.py), [core](app/core), [db](app/db) | Router registration, probes, settings, errors and connections |
-| [app/modules](app/modules) | Domain routers, schemas, models and services |
-| [app/workers](app/workers) | Celery configuration, schedules and tasks |
-| [migrations](migrations) | Alembic environment and revisions |
-| [scripts](scripts), [tests](tests) | Evaluation startup, isolated integration runner and pytest suite |
+See the [architecture guide](ARCHITECTURE.md) for transaction boundaries, dispatch recovery and scaling trade-offs.
 
 ## Run locally
 
@@ -52,6 +27,8 @@ uv sync --locked --all-groups --python 3.12
 cp .env.example .env
 ```
 
+### Environment configuration
+
 Keep an existing `.env` if you have one. Add the following **local-only** settings to match the example database URL. Compose reads these separately from the application.
 
 ```dotenv
@@ -61,8 +38,10 @@ POSTGRES_DB=tomato_live
 ```
 
 - Replace the blank `JWT_SECRET` and `PAYMENT_WEBHOOK_SECRET` values with separate random secrets. Run `openssl rand -hex 32` once per value. Keep the file private.
-- Keep the example `DATABASE_URL` and `REDIS_URL` for host processes. Set `ENABLE_EVAL_HOOKS=true` for the demo. The public actor generator issues tokens.
+- Keep the example `DATABASE_URL` and `REDIS_URL` for host processes. Enable `ENABLE_EVAL_HOOKS=true` only in an isolated demo environment. Anyone with access to the actor generator can obtain tokens.
 - For model responses, set `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` to a valid key and a function-calling model ID supporting required tool calls. Without a configured model, support uses the rule-based answer.
+
+### Start the services
 
 ```bash
 docker compose up -d --wait postgres redis
@@ -80,34 +59,20 @@ uv run --locked celery -A app.workers.celery_app:celery_app worker --loglevel=IN
 uv run --locked celery -A app.workers.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/tomato-live-beat
 ```
 
-Open [Swagger UI](http://127.0.0.1:8000/docs) and [readiness](http://127.0.0.1:8000/health/ready), then run the [delivery demo](docs/API_REFERENCE.md#delivery-demo). The [public API](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/) exposes [Swagger UI](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/docs) and a separate [readiness check](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/health/ready).
+## API documentation
 
-## Checks
+Open [local Swagger UI](http://127.0.0.1:8000/docs) to explore requests and responses. The [API reference](docs/API_REFERENCE.md) covers authentication, payment signatures, error codes and tracking events. Check [local readiness](http://127.0.0.1:8000/health/ready) for PostgreSQL and Redis connectivity.
 
-```bash
-uv run --locked ruff check .
-uv run --locked ruff format --check .
-uv run --locked pytest
-bash scripts/test-integration.sh
-```
+## Delivery simulation
 
-The integration runner starts isolated PostgreSQL and Redis on ports 55432 and 56379, sets test URLs, migrates, runs pytest and removes its test volumes on exit. Use it for database and Redis coverage. These commands describe how to verify the implementation. No benchmark or simulator result is claimed.
+The repository provides a [six-step delivery demo](docs/API_REFERENCE.md#delivery-demo) using Bash, curl, jq and Python 3. There is no standalone simulator. Start the local stack with actor generation enabled, then run the blocks in one shell with the API's payment signing secret. The demo creates accounts, places and pays for an order, starts tracking, accepts a rider offer and completes delivery.
+
+## Deployment
+
+Build the Docker image, configure PostgreSQL and Redis, and run `alembic upgrade head` once per release. Start the API, Celery worker and one Beat scheduler per broker. The [deployment guide](docs/DEPLOYMENT.md) includes Docker commands, Northflank settings and a single-replica option.
 
 ## Limits and trade-offs
 
-Dispatch is eventually consistent across the database and queue. A Redis outage affects discovery, scheduling and streams. SSE reconnects with current state only. ETA uses a fixed speed and distance multiplier without traffic. Support can return a valid fallback even when inference fails. The single-replica evaluation configuration shares resources between API and worker. Capacity at 50,000 orders/day remains unmeasured.
+Dispatch is eventually consistent across PostgreSQL and the task queue. Redis outages affect rider discovery, scheduling and live streams. Reconnecting SSE clients receive the current state without missed events. ETA uses a fixed speed and distance multiplier without traffic data.
 
-## Submission checklist
-
-- [ ] Confirm the public GitHub repository opens without authentication and includes this revision.
-- [ ] Add the working public API URL and verify readiness.
-- [ ] Open deployed Swagger UI at `/docs`.
-- [ ] Confirm worker execution and one running Beat scheduler.
-- [ ] Confirm deployment migrations are at Alembic head.
-- [ ] Enable and exercise evaluation hooks in the isolated evaluation environment.
-- [ ] Configure the webhook secret and verify a signed payment.
-- [ ] Confirm live OpenRouter tool calls with provider evidence.
-- [ ] Record test results and supply simulator results if available.
-- [x] Prepare the technical walkthrough and mandatory answers.
-- [ ] Record or deliver the walkthrough.
-- [x] Document known limitations and workload assumptions.
+The single-replica launcher shares resources between the API and worker. Capacity at 50,000 orders per day remains unmeasured. A successful support response can come from the fallback when inference fails.

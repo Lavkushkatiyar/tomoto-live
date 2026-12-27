@@ -1,6 +1,6 @@
 # Deploying Tomato Live
 
-The [Dockerfile](../Dockerfile) builds a Python 3.12 image from the repository root, installs locked runtime dependencies with uv and runs as UID 10001. It includes Alembic and the [evaluation launcher](../scripts/start-evaluation.sh). The default command starts only Uvicorn. The local Compose file provisions development data services only.
+The [Dockerfile](../Dockerfile) builds a Python 3.12 image from the repository root, installs locked runtime dependencies with uv and runs as UID 10001. It includes Alembic and the [single-replica launcher](../scripts/start-evaluation.sh). The default command starts only Uvicorn. The local Compose file provisions development data services only.
 
 ## Runtime configuration
 
@@ -14,13 +14,15 @@ Use a private runtime secret store. Supply the appropriate values to the API, wo
 | `JWT_SECRET` | Strong random signing key, identical across API replicas. Replace the development default. |
 | `PAYMENT_WEBHOOK_SECRET` | Independent high-entropy key shared with the webhook sender. Unset yields 503. A blank string can become an empty signing key. |
 | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Required for live inference. Use an authorized model ID supporting function calls and both required and disabled tool choices. Allow outbound HTTPS to `openrouter.ai`. |
-| `ENABLE_EVAL_HOOKS` | Defaults to `false`. Set `true` only for isolated evaluation. Anyone reaching the hook can create users and obtain tokens. |
+| `ENABLE_EVAL_HOOKS` | Defaults to `false`. Set `true` only for isolated simulations. Anyone reaching the hook can create users and obtain tokens. |
 
 Use PostgreSQL with a persistent database and a migration role able to create tables, enum types, constraints and indexes. Local Compose uses PostgreSQL 16 and Redis 7. Percent-encode URL credentials. For Upstash use the service hostname and TCP endpoint, for example
 
 ```text
 rediss://default:<encoded-password>@<upstash-host>:6379/0?ssl_cert_reqs=required
 ```
+
+If readiness reports Redis unavailable and logs show `Invalid SSL Certificate Requirements Flag: CERT_REQUIRED`, set `ssl_cert_reqs=required` in the runtime `REDIS_URL` and restart all affected services. The async Redis client expects lowercase values. Keep certificate verification enabled.
 
 Redis must support GEO, hashes, expiry, transactions, Lua, Pub/Sub and Celery broker operations. A REST URL cannot serve these clients. Keep database and Redis ports private. Budget for persistent stream connections, broker traffic and provider command limits.
 
@@ -59,10 +61,10 @@ docker run --rm --env-file "$runtime_env" tomato-live celery -A app.workers.cele
 ## Northflank
 
 1. Use the repository root as build context and select the root Dockerfile. Attach runtime configuration and reachable PostgreSQL and Redis services. Run the migration commands above as a one-off job using the built image, starting with `alembic upgrade head`.
-2. Choose **one** process layout. For evaluation, set one replica and override the command with `/app/scripts/start-evaluation.sh`. It runs Uvicorn and a worker with embedded Beat, concurrency 1 and a schedule file in `/tmp`. If either child exits, the launcher stops the other. For independent scaling use the commands below on separate services. Keep one Beat instance per broker across deployments.
+2. Choose **one** process layout. For a combined deployment, set one replica and override the command with `/app/scripts/start-evaluation.sh`. It runs Uvicorn and a worker with embedded Beat, concurrency 1 and a schedule file in `/tmp`. If either child exits, the launcher stops the other. For independent scaling use the commands below on separate services. Keep one Beat instance per broker across deployments.
 3. Expose only the API's HTTP port 8000 through public HTTPS. Preserve authorization and signature headers, disable response buffering for SSE and allow idle periods longer than the 10-second stream wait. Workers and Beat need no public port.
 4. Set the liveness path to `/health`. Check `/health/ready` before routing traffic. Configure the sender for `POST /api/payments/webhook` with the same signing key and synchronized clocks.
-5. Record the actual public hostname only after checking it. Disable the evaluation hook after assessment and isolate or retire generated data and tokens. Disabling the route does not revoke issued JWTs.
+5. Disable actor generation after testing and isolate or retire generated data and tokens. Disabling the route does not revoke issued JWTs.
 
 | Separate service | Container command |
 |---|---|
@@ -73,10 +75,10 @@ docker run --rm --env-file "$runtime_env" tomato-live celery -A app.workers.cele
 ## Release checks
 
 ```bash
-BASE=https://api.example.invalid
+BASE=https://acciojob--tomoto-api--bcjmddfr42g6.code.run
 curl -fsS "$BASE/health"
 curl -fsS "$BASE/health/ready"
 curl -fsS "$BASE/openapi.json" >/dev/null
 ```
 
-Liveness reports `ok`. Readiness runs PostgreSQL `SELECT 1` and Redis `PING`, returning `ready` or 503. Neither checks migrations, Celery or inference. Open `/docs`, inspect Beat logs for reconciliation and cleanup, then confirm worker execution and assignment with the [delivery demo](API_REFERENCE.md#delivery-demo). Check provider activity separately since HTTP 200 from support can be a fallback. No deployment outcome is assumed.
+Liveness reports `ok`. Readiness runs PostgreSQL `SELECT 1` and Redis `PING`, returning `ready` or 503. Neither checks migrations, Celery or inference. Open `/docs`, inspect Beat logs for reconciliation and cleanup, then confirm worker execution and assignment with the [delivery demo](API_REFERENCE.md#delivery-demo). Check provider activity separately since HTTP 200 from support can be a fallback.

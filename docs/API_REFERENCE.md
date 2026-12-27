@@ -30,7 +30,7 @@ Example output for the selected fields
 }
 ```
 
-## Health, accounts and evaluation
+## Health, accounts and test actors
 
 | Method and path | Access and request | Success example | Errors |
 |---|---|---|---|
@@ -171,12 +171,12 @@ Admin only. Optional query parameters are `limit` (1–100, default 50), `offset
 
 ```bash
 curl -fsS -H 'Authorization: Bearer <admin-token>' \
-  'https://api.example.invalid/api/admin/orders?limit=10&offset=0&delay_reason=PICKUP_PENDING'
+  'http://127.0.0.1:8000/api/admin/orders?limit=10&offset=0&delay_reason=PICKUP_PENDING'
 ```
 
 ## Delivery demo
 
-Run the blocks in order in one Bash session with curl, jq and Python 3. Start the [local services](../README.md#run-locally) with hooks enabled. Use an isolated area without competing online riders. Replace the base URL for a hosted evaluation. Stop on any HTTP error. Keep tokens and signing keys out of recordings.
+Run the blocks in order in one Bash session with curl, jq and Python 3. Start the [local services](../README.md#run-locally) with hooks enabled. Use an isolated area without competing online riders. For a hosted demo, set `BASE` in step 1 to your isolated API origin. Stop on any HTTP error and keep tokens and signing keys private.
 
 ### 1. Generate actors
 
