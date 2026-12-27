@@ -2,6 +2,7 @@ from random import uniform
 from secrets import token_urlsafe
 from uuid import uuid4
 
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -12,10 +13,13 @@ from app.modules.evaluation.schemas import (
     ActorGenerationRequest,
     ActorGenerationResponse,
     ActorResponse,
+    Coordinates,
     RiderActorResponse,
 )
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
+from app.modules.riders.schemas import GEO_MAX_LATITUDE, RiderCoordinates
+from app.modules.riders.service import store_rider_locations
 
 
 def create_eval_user(role: UserRole, password_hash: str) -> User:
@@ -29,9 +33,21 @@ def create_eval_user(role: UserRole, password_hash: str) -> User:
     )
 
 
+def random_rider_coordinates(near: Coordinates) -> RiderCoordinates:
+    latitude = min(GEO_MAX_LATITUDE, max(-GEO_MAX_LATITUDE, near.lat))
+    return RiderCoordinates(
+        lat=uniform(
+            max(-GEO_MAX_LATITUDE, latitude - 0.005),
+            min(GEO_MAX_LATITUDE, latitude + 0.005),
+        ),
+        lng=uniform(max(-180, near.lng - 0.005), min(180, near.lng + 0.005)),
+    )
+
+
 async def generate_actors(
     db: AsyncSession,
     request: ActorGenerationRequest,
+    redis: Redis,
 ) -> ActorGenerationResponse:
     password_hash = await run_in_threadpool(
         hash_password,
@@ -115,5 +131,16 @@ async def generate_actors(
                 for user in customers
             ],
         )
+
+        if riders:
+            # Flush first so database constraint failures cannot leave location keys.
+            await db.flush()
+            await store_rider_locations(
+                redis,
+                [
+                    (rider.id, random_rider_coordinates(request.near))
+                    for rider in riders
+                ],
+            )
 
     return response

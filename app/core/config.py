@@ -11,13 +11,14 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/tomato_live"
     )
+    redis_url: str = "redis://127.0.0.1:6379/0"
     jwt_secret: SecretStr = Field(
         default=SecretStr("development-only-change-me"), min_length=3
     )
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_expiration_minutes: int = Field(default=60, gt=0)
     enable_eval_hooks: bool = False
-
+    payment_webhook_secret: SecretStr | None = None
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
