@@ -10,6 +10,26 @@ Paths are relative to the API origin. All path IDs are UUIDs. Examples abbreviat
 {"error":{"code":"PAYMENT_REQUIRED","message":"Payment must succeed before order acceptance","details":null}}
 ```
 
+## GET /
+
+Public project overview. No headers or body required. Returns 200 JSON with the project name, description, API version, features, technology stack, documentation and health links, GitHub repository and developer. No route-specific errors or dependency checks.
+
+```bash
+curl -fsS http://127.0.0.1:8000/ | jq '{name, api_version, documentation, health, readiness}'
+```
+
+Example output for the selected fields
+
+```json
+{
+  "name": "Tomato Live",
+  "api_version": "0.1.0",
+  "documentation": {"swagger": "/docs", "redoc": "/redoc", "openapi": "/openapi.json"},
+  "health": "/health",
+  "readiness": "/health/ready"
+}
+```
+
 ## Health, accounts and evaluation
 
 | Method and path | Access and request | Success example | Errors |
