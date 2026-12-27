@@ -8,6 +8,9 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
+from celery import Celery
+from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy import delete, event, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -16,15 +19,26 @@ from sqlalchemy.orm import ORMExecuteState, Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.exceptions import APIError
+from app.db.session import get_db
+from app.main import app
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
+from app.modules.auth.security import create_access_token
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
-from app.modules.dispatch.services import create_dispatch_offer
+from app.modules.dispatch.services import create_dispatch_offer, dispatch_order
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.models import Order
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
+from app.modules.riders.schemas import RiderCoordinates
+from app.modules.riders.service import (
+    RIDERS_GEO_KEY,
+    find_nearby_available_riders,
+    rider_heartbeat_key,
+    store_rider_locations,
+)
+from app.workers.celery_app import DISPATCH_ORDER_TASK
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,9 @@ class DispatchScenario:
     second_order: UUID
     first_rider: UUID
     second_rider: UUID
+    restaurant_owner: UUID
+    first_rider_user: UUID
+    second_rider_user: UUID
 
 
 @pytest.fixture
@@ -92,7 +109,16 @@ async def scenario() -> AsyncIterator[DispatchScenario]:
             await db.flush()
             db.add_all(orders)
         try:
-            yield DispatchScenario(sessions, *order_ids, *rider_ids)
+            yield DispatchScenario(
+                sessions=sessions,
+                first_order=orders[0].id,
+                second_order=orders[1].id,
+                first_rider=riders[0].id,
+                second_rider=riders[1].id,
+                restaurant_owner=owner.id,
+                first_rider_user=first.id,
+                second_rider_user=second.id,
+            )
         finally:
             async with sessions.begin() as db:
                 await db.execute(
@@ -439,3 +465,337 @@ async def test_dispatch_migration_repairs_old_downgrade_and_round_trips() -> Non
                 await connection.execute(DropSchema(schema, cascade=True))
     finally:
         await engine.dispose()
+
+
+@pytest.fixture
+async def dispatch_redis(scenario: DispatchScenario) -> AsyncIterator[Redis]:
+    url = os.getenv("TEST_RIDER_REDIS_URL")
+    if not url:
+        pytest.skip("Set TEST_RIDER_REDIS_URL to a disposable Redis instance")
+
+    async with Redis.from_url(url, decode_responses=True) as redis:
+        rider_ids = [scenario.first_rider, scenario.second_rider]
+        try:
+            await store_rider_locations(
+                redis,
+                [
+                    (rider_ids[0], RiderCoordinates(lat=12.001, lng=77)),
+                    (rider_ids[1], RiderCoordinates(lat=12.01, lng=77)),
+                ],
+            )
+            yield redis
+        finally:
+            for rider_id in rider_ids:
+                await redis.delete(
+                    rider_heartbeat_key(rider_id), f"rider:{rider_id}:location"
+                )
+                await redis.zrem(RIDERS_GEO_KEY, str(rider_id))
+
+
+async def test_concurrent_dispatch_jobs_choose_nearest_and_share_one_reservation(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    async with asyncio.timeout(10):
+        first, duplicate = await asyncio.gather(
+            dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order),
+            dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order),
+        )
+
+    assert first is not None
+    assert duplicate == first
+    replay = await dispatch_order(
+        scenario.sessions, dispatch_redis, scenario.first_order
+    )
+    assert replay == first
+    offers, reservations = await persisted_state(scenario)
+    assert [(offer.id, offer.rider_id) for offer in offers] == [
+        (first, scenario.first_rider)
+    ]
+    assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
+
+
+async def test_dispatch_tries_next_rider_when_capacity_changes_after_discovery(
+    scenario: DispatchScenario,
+    dispatch_redis: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def discover(
+        db: AsyncSession, redis: Redis, coordinates: RiderCoordinates
+    ) -> list[Rider]:
+        riders = await find_nearby_available_riders(db, redis, coordinates)
+        assert [rider.id for rider in riders] == [
+            scenario.first_rider,
+            scenario.second_rider,
+        ]
+        async with scenario.sessions() as competing_session:
+            await create_dispatch_offer(
+                competing_session, scenario.second_order, scenario.first_rider
+            )
+        return riders
+
+    monkeypatch.setattr(
+        "app.modules.dispatch.services.find_nearby_available_riders", discover
+    )
+    chosen = await dispatch_order(
+        scenario.sessions, dispatch_redis, scenario.first_order
+    )
+
+    assert chosen is not None
+    offers, reservations = await persisted_state(scenario)
+    by_order = {offer.order_id: offer for offer in offers}
+    assert by_order[scenario.first_order].id == chosen
+    assert by_order[scenario.first_order].rider_id == scenario.second_rider
+    assert by_order[scenario.second_order].rider_id == scenario.first_rider
+    assert reservations == {scenario.first_rider: 1, scenario.second_rider: 1}
+
+
+async def test_dispatch_returns_no_offer_when_all_nearby_riders_are_offline(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    await dispatch_redis.delete(
+        rider_heartbeat_key(scenario.first_rider),
+        rider_heartbeat_key(scenario.second_rider),
+    )
+    assert (
+        await dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order)
+        is None
+    )
+    offers, reservations = await persisted_state(scenario)
+    assert offers == []
+    assert reservations == {scenario.first_rider: 0, scenario.second_rider: 0}
+
+
+@pytest.fixture
+async def dispatch_client(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[AsyncClient]:
+    async def session_override() -> AsyncIterator[AsyncSession]:
+        async with scenario.sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, session_override)
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        yield client
+
+
+def auth_header(user_id: UUID, role: UserRole) -> dict[str, str]:
+    return {"Authorization": f"Bearer {create_access_token(user_id, role)}"}
+
+
+@pytest.mark.parametrize(
+    ("initial", "target", "commit_failure", "status_code", "enqueued"),
+    [
+        pytest.param(
+            OrderStatus.ACCEPTED, OrderStatus.READY, False, 200, True, id="ready"
+        ),
+        pytest.param(
+            OrderStatus.PLACED,
+            OrderStatus.READY,
+            False,
+            409,
+            False,
+            id="invalid-transition",
+        ),
+        pytest.param(
+            OrderStatus.PLACED,
+            OrderStatus.ACCEPTED,
+            False,
+            200,
+            False,
+            id="other-success",
+        ),
+        pytest.param(
+            OrderStatus.ACCEPTED, OrderStatus.READY, True, 500, False, id="commit-fails"
+        ),
+    ],
+)
+async def test_dispatch_publish_depends_on_committed_ready_transition(
+    scenario: DispatchScenario,
+    dispatch_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    initial: OrderStatus,
+    target: OrderStatus,
+    commit_failure: bool,
+    status_code: int,
+    enqueued: bool,
+) -> None:
+    async with scenario.sessions.begin() as db:
+        order = await db.get_one(Order, scenario.first_order)
+        order.status = initial
+
+    if commit_failure:
+
+        def fail_commit(_: Session) -> None:
+            raise RuntimeError("injected commit failure")
+
+        async def failing_session() -> AsyncIterator[AsyncSession]:
+            async with scenario.sessions() as db:
+                event.listen(db.sync_session, "before_commit", fail_commit, once=True)
+                yield db
+
+        monkeypatch.setitem(app.dependency_overrides, get_db, failing_session)
+
+    published: list[tuple[str, list[str], bool]] = []
+
+    async def publish(_: object, name: str, *, args: list[str], retry: bool) -> None:
+        async with scenario.sessions() as independent_session:
+            committed = await independent_session.get_one(Order, scenario.first_order)
+            assert committed.status is OrderStatus.READY
+        published.append((name, args, retry))
+
+    monkeypatch.setattr("app.modules.orders.router.run_in_threadpool", publish)
+    response = await dispatch_client.post(
+        f"/api/orders/{scenario.first_order}/status",
+        json={"status": target.value},
+        headers=auth_header(scenario.restaurant_owner, UserRole.RESTAURANT),
+    )
+
+    assert response.status_code == status_code, response.text
+    assert published == (
+        [(DISPATCH_ORDER_TASK, [str(scenario.first_order)], False)] if enqueued else []
+    )
+    async with scenario.sessions() as db:
+        saved = await db.get_one(Order, scenario.first_order)
+        assert saved.status is (target if status_code == 200 else initial)
+
+
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        ("anonymous", 401),
+        ("restaurant", 403),
+        ("other_rider", 403),
+        ("missing_rider", 404),
+        ("owner", 200),
+    ],
+)
+async def test_rider_offers_endpoint_requires_rider_profile_ownership(
+    scenario: DispatchScenario, dispatch_client: AsyncClient, caller: str, expected: int
+) -> None:
+    rider_id = uuid4() if caller == "missing_rider" else scenario.first_rider
+    headers = {
+        "anonymous": {},
+        "restaurant": auth_header(scenario.restaurant_owner, UserRole.RESTAURANT),
+        "other_rider": auth_header(scenario.second_rider_user, UserRole.RIDER),
+    }.get(caller, auth_header(scenario.first_rider_user, UserRole.RIDER))
+
+    response = await dispatch_client.get(
+        f"/api/riders/{rider_id}/offers", headers=headers
+    )
+
+    assert response.status_code == expected, response.text
+    if expected == 200:
+        assert response.json() == {"offers": []}
+
+
+async def test_rider_offers_returns_only_valid_pending_offers_in_evaluator_format(
+    scenario: DispatchScenario, dispatch_client: AsyncClient
+) -> None:
+    async with scenario.sessions() as db:
+        valid = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+    now = datetime.now(UTC)
+    async with scenario.sessions.begin() as db:
+        db.add_all(
+            [
+                DispatchOffer(
+                    order_id=scenario.first_order,
+                    rider_id=scenario.first_rider,
+                    status=offer_status,
+                    created_at=now - timedelta(seconds=10),
+                    expires_at=now + timedelta(seconds=20),
+                    resolved_at=now,
+                )
+                for offer_status in (
+                    OfferStatus.EXPIRED,
+                    OfferStatus.ACCEPTED,
+                    OfferStatus.CANCELLED,
+                )
+            ]
+            + [
+                DispatchOffer(
+                    order_id=scenario.second_order,
+                    rider_id=scenario.first_rider,
+                    status=OfferStatus.PENDING,
+                    created_at=now - timedelta(seconds=40),
+                    expires_at=now - timedelta(seconds=10),
+                )
+            ]
+        )
+    headers = auth_header(scenario.first_rider_user, UserRole.RIDER)
+    path = f"/api/riders/{scenario.first_rider}/offers"
+    response = await dispatch_client.get(path, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "offers": [{"offer_id": str(valid.id), "order_id": str(scenario.first_order)}]
+    }
+
+    async with scenario.sessions.begin() as db:
+        order = await db.get_one(Order, scenario.first_order)
+        order.status = OrderStatus.CANCELLED
+    response = await dispatch_client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"offers": []}
+
+
+async def test_real_celery_worker_consumes_dispatch_job_and_returns_offer(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    database_url = os.environ["TEST_DISPATCH_DATABASE_URL"]
+    redis_url = os.environ["TEST_RIDER_REDIS_URL"]
+    queue = f"dispatch-verification-{uuid4()}"
+    producer = Celery("dispatch_verification", broker=redis_url, backend=redis_url)
+    worker = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "celery",
+        "-A",
+        "app.workers.celery_app:celery_app",
+        "worker",
+        "--pool=solo",
+        "--loglevel=WARNING",
+        "--without-gossip",
+        "--without-mingle",
+        "--without-heartbeat",
+        "--queues",
+        queue,
+        env={**os.environ, "DATABASE_URL": database_url, "REDIS_URL": redis_url},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+
+    def submit_job() -> str:
+        result = producer.send_task(
+            DISPATCH_ORDER_TASK, args=[str(scenario.first_order)], queue=queue
+        )
+        try:
+            offer_id = result.get(timeout=15)
+            assert isinstance(offer_id, str)
+            return offer_id
+        finally:
+            result.forget()
+
+    try:
+        offer_id = await asyncio.to_thread(submit_job)
+        offers, reservations = await persisted_state(scenario)
+        assert [(str(offer.id), offer.rider_id) for offer in offers] == [
+            (offer_id, scenario.first_rider)
+        ]
+        assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
+    finally:
+        if worker.returncode is None:
+            worker.terminate()
+        try:
+            async with asyncio.timeout(5):
+                output, _ = await worker.communicate()
+        except TimeoutError:
+            worker.kill()
+            output, _ = await worker.communicate()
+        await asyncio.to_thread(producer.close)
+        if output:
+            print(output.decode())
