@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import status
@@ -10,6 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import APIError
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
+from app.modules.dispatch.enums import OfferStatus
+from app.modules.dispatch.models import DispatchOffer
+from app.modules.orders.enums import OrderStatus
 from app.modules.orders.models import Order
 from app.modules.orders.schemas import (
     OrderCreateRequest,
@@ -192,7 +196,12 @@ async def update_order_status(
     request: OrderStatusUpdateRequest,
 ) -> OrderDetailResponse:
     try:
-        statement = select(Order).where(Order.id == order_id).with_for_update()
+        statement = (
+            select(Order)
+            .where(Order.id == order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
 
         result = await db.execute(statement)
         order = result.scalar_one_or_none()
@@ -217,8 +226,13 @@ async def update_order_status(
             role=user.role,
         )
 
-        order.status = request.status
+        await release_order_capacity(
+            db,
+            order,
+            request.status,
+        )
 
+        order.status = request.status
         await db.flush()
         await db.refresh(order)
 
@@ -231,3 +245,67 @@ async def update_order_status(
     except Exception:
         await db.rollback()
         raise
+
+
+async def release_order_capacity(
+    db: AsyncSession,
+    order: Order,
+    new_status: OrderStatus,
+) -> None:
+    if new_status not in {
+        OrderStatus.DELIVERED,
+        OrderStatus.CANCELLED,
+    }:
+        return
+
+    if order.rider_id is not None:
+        rider = await db.get(
+            Rider,
+            order.rider_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if rider is None or rider.active_orders < 1:
+            raise RuntimeError("Active rider assignment is missing")
+
+        rider.active_orders -= 1
+        return
+
+    if new_status != OrderStatus.CANCELLED:
+        return
+
+    offer = await db.scalar(
+        select(DispatchOffer).where(
+            DispatchOffer.order_id == order.id,
+            DispatchOffer.status == OfferStatus.PENDING,
+        )
+    )
+
+    if offer is None:
+        return
+
+    rider = await db.get(
+        Rider,
+        offer.rider_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+    if rider is None or rider.reserved_slots < 1:
+        raise RuntimeError("Offer reservation is missing")
+
+    offer = await db.get(
+        DispatchOffer,
+        offer.id,
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+    if offer is None or offer.status != OfferStatus.PENDING:
+        raise RuntimeError("Pending offer changed unexpectedly")
+
+    rider.reserved_slots -= 1
+
+    offer.status = OfferStatus.CANCELLED
+    offer.resolved_at = datetime.now(UTC)

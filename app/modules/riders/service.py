@@ -18,6 +18,12 @@ from app.modules.riders.schemas import RiderCoordinates, RiderLocation
 
 RIDERS_GEO_KEY = "riders:geo"
 HEARTBEAT_TTL_SECONDS = 60
+REMOVE_OFFLINE_RIDER_SCRIPT = """
+if redis.call('EXISTS', KEYS[2]) == 0 then
+    return redis.call('ZREM', KEYS[1], ARGV[1])
+end
+return 0
+"""
 
 
 def rider_heartbeat_key(rider_id: UUID | str) -> str:
@@ -150,3 +156,14 @@ async def find_nearby_available_riders(
         raise location_unavailable() from exc
 
     return eligible
+
+
+async def cleanup_offline_riders(redis: Redis) -> None:
+    async for member, _ in redis.zscan_iter(RIDERS_GEO_KEY):
+        await redis.eval(
+            REMOVE_OFFLINE_RIDER_SCRIPT,
+            2,
+            RIDERS_GEO_KEY,
+            rider_heartbeat_key(member),
+            member,
+        )

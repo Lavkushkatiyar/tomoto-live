@@ -400,6 +400,7 @@ async def test_update_order_status_updates_order_and_commits() -> None:
     request = create_order_request(uuid4())
     order = build_order(customer.id, request)
     db.execute.return_value = create_order_result(order)
+    db.scalar.return_value = None
 
     response = await update_order_status(
         db,
@@ -493,6 +494,7 @@ async def test_update_order_status_rolls_back_and_reraises_database_errors() -> 
     customer = make_user(UserRole.CUSTOMER)
     order = build_order(customer.id, create_order_request(uuid4()))
     db.execute.return_value = create_order_result(order)
+    db.scalar.return_value = None
     flush_error = RuntimeError("flush failed")
     db.flush.side_effect = flush_error
 
