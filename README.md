@@ -4,7 +4,7 @@
 
 Tomato Live coordinates customers, restaurants and riders from payment through delivery. The central problem is assigning a ready order once while riders move, offers time out and clients retry. PostgreSQL protects assignments and capacity. Redis supplies nearby riders and live updates. Customers can follow deliveries and ask support what is holding up an order.
 
-[Architecture](docs/ARCHITECTURE.md) · [API reference and runnable demo](docs/API_REFERENCE.md) · [Northflank deployment](docs/DEPLOYMENT.md) · [Evaluator walkthrough](docs/WALKTHROUGH.md)
+[Architecture](ARCHITECTURE.md) · [API reference and runnable demo](docs/API_REFERENCE.md) · [Northflank deployment](docs/DEPLOYMENT.md) · [Evaluator walkthrough](docs/WALKTHROUGH.md)
 
 ## Implementation status
 
@@ -80,7 +80,7 @@ uv run --locked celery -A app.workers.celery_app:celery_app worker --loglevel=IN
 uv run --locked celery -A app.workers.celery_app:celery_app beat --loglevel=INFO --schedule=/tmp/tomato-live-beat
 ```
 
-Open [Swagger UI](http://127.0.0.1:8000/docs) and [readiness](http://127.0.0.1:8000/health/ready), then run the [delivery demo](docs/API_REFERENCE.md#delivery-demo). No verified public API URL is available in this checkout.
+Open [Swagger UI](http://127.0.0.1:8000/docs) and [readiness](http://127.0.0.1:8000/health/ready), then run the [delivery demo](docs/API_REFERENCE.md#delivery-demo). The [public API](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/) exposes [Swagger UI](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/docs) and a separate [readiness check](https://acciojob--tomoto-api--bcjmddfr42g6.code.run/health/ready).
 
 ## Checks
 
