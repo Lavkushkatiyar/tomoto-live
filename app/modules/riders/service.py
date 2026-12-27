@@ -1,12 +1,16 @@
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from itertools import batched
+from typing import cast
 from uuid import UUID
 
 from fastapi import status
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.exceptions import APIError
 from app.modules.auth.models import User
 from app.modules.riders.models import Rider
@@ -14,6 +18,10 @@ from app.modules.riders.schemas import RiderCoordinates, RiderLocation
 
 RIDERS_GEO_KEY = "riders:geo"
 HEARTBEAT_TTL_SECONDS = 60
+
+
+def rider_heartbeat_key(rider_id: UUID | str) -> str:
+    return f"rider:{rider_id}:heartbeat"
 
 
 def location_unavailable() -> APIError:
@@ -46,7 +54,7 @@ async def store_rider_locations(
                     },
                 )
                 pipeline.set(
-                    f"rider:{rider_id}:heartbeat", "1", ex=HEARTBEAT_TTL_SECONDS
+                    rider_heartbeat_key(rider_id), "1", ex=HEARTBEAT_TTL_SECONDS
                 )
             await pipeline.execute()
     except RedisError as exc:
@@ -88,3 +96,57 @@ async def update_rider_location(
         )
 
     await store_rider_locations(redis, [(rider_id, coordinates)])
+
+
+async def find_nearby_available_riders(
+    db: AsyncSession,
+    redis: Redis,
+    coordinates: RiderCoordinates,
+    *,
+    required_capacity: int = 1,
+) -> list[Rider]:
+    """Return eligible riders in ascending distance order."""
+    if required_capacity < 1:
+        raise ValueError("Required capacity must be at least one")
+
+    settings = get_settings()
+    eligible: list[Rider] = []
+    try:
+        members = cast(
+            list[str],
+            await redis.geosearch(
+                RIDERS_GEO_KEY,
+                longitude=coordinates.lng,
+                latitude=coordinates.lat,
+                radius=settings.rider_search_radius_km,
+                unit="km",
+                sort="ASC",
+            ),
+        )
+        for batch in batched(members, settings.rider_search_batch_size):
+            async with redis.pipeline(transaction=False) as pipeline:
+                for member in batch:
+                    pipeline.exists(rider_heartbeat_key(member))
+                heartbeats = await pipeline.execute()
+
+            online_ids = [
+                UUID(member)
+                for member, online in zip(batch, heartbeats, strict=True)
+                if online
+            ]
+            if not online_ids:
+                continue
+
+            riders = await db.scalars(select(Rider).where(Rider.id.in_(online_ids)))
+            by_id = {
+                rider.id: rider
+                for rider in riders
+                if rider.is_available and rider.available_capacity >= required_capacity
+            }
+            eligible.extend(
+                by_id[rider_id] for rider_id in online_ids if rider_id in by_id
+            )
+    except RedisError as exc:
+        raise location_unavailable() from exc
+
+    return eligible

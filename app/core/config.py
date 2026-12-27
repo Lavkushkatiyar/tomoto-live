@@ -12,6 +12,8 @@ class Settings(BaseSettings):
         "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/tomato_live"
     )
     redis_url: str = "redis://127.0.0.1:6379/0"
+    rider_search_radius_km: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    rider_search_batch_size: int = Field(default=20, gt=0)
     jwt_secret: SecretStr = Field(
         default=SecretStr("development-only-change-me"), min_length=3
     )
