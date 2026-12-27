@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from redis.asyncio import Redis
@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+from sqlalchemy.sql import select
 
 from app.core.config import get_settings
 from app.modules.dispatch.enums import OfferStatus
@@ -20,7 +21,15 @@ from app.modules.dispatch.services import (
     dispatch_order,
     expire_dispatch_offer,
 )
-from app.workers.celery_app import DISPATCH_ORDER_TASK, EXPIRE_OFFER_TASK, celery_app
+from app.modules.orders.enums import OrderStatus
+from app.modules.orders.models import Order
+from app.modules.riders.service import cleanup_offline_riders
+from app.workers.celery_app import (
+    DISPATCH_ORDER_TASK,
+    EXPIRE_OFFER_TASK,
+    RECONCILE_DISPATCH_TASK,
+    celery_app,
+)
 
 
 @asynccontextmanager
@@ -81,13 +90,9 @@ async def run_expiration(
         return await expire_dispatch_offer(db, offer_id)
 
 
-@celery_app.task(
-    name=DISPATCH_ORDER_TASK,
-    acks_late=True,
-)
+@celery_app.task(name=DISPATCH_ORDER_TASK, acks_late=True)
 def dispatch_order_task(order_id: str) -> str | None:
     result = asyncio.run(run_dispatch(UUID(order_id)))
-
     if result is None:
         return None
 
@@ -97,7 +102,6 @@ def dispatch_order_task(order_id: str) -> str | None:
         args=[str(offer_id)],
         eta=expires_at,
     )
-
     return str(offer_id)
 
 
@@ -121,3 +125,67 @@ def expire_offer_task(offer_id: str) -> None:
             DISPATCH_ORDER_TASK,
             args=[str(result.redispatch_order_id)],
         )
+
+
+async def collect_reconciliation_work() -> tuple[
+    list[UUID],
+    list[UUID],
+]:
+    async with worker_sessions() as sessions, sessions() as db:
+        expired_offer_ids = await db.scalars(
+            select(DispatchOffer.id).where(
+                DispatchOffer.status == OfferStatus.PENDING,
+                DispatchOffer.expires_at <= datetime.now(UTC),
+            )
+        )
+
+        pending_offer_exists = (
+            select(DispatchOffer.id)
+            .where(
+                DispatchOffer.order_id == Order.id,
+                DispatchOffer.status == OfferStatus.PENDING,
+            )
+            .exists()
+        )
+
+        ready_order_ids = await db.scalars(
+            select(Order.id).where(
+                Order.status == OrderStatus.READY,
+                Order.rider_id.is_(None),
+                ~pending_offer_exists,
+            )
+        )
+
+        return list(expired_offer_ids), list(ready_order_ids)
+
+
+@celery_app.task(name=RECONCILE_DISPATCH_TASK)
+def reconcile_dispatch_task() -> None:
+    expired_offers, ready_orders = asyncio.run(collect_reconciliation_work())
+
+    for offer_id in expired_offers:
+        celery_app.send_task(
+            EXPIRE_OFFER_TASK,
+            args=[str(offer_id)],
+        )
+
+    for order_id in ready_orders:
+        celery_app.send_task(
+            DISPATCH_ORDER_TASK,
+            args=[str(order_id)],
+        )
+
+
+async def run_rider_cleanup() -> None:
+    async with Redis.from_url(
+        get_settings().redis_url,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    ) as redis:
+        await cleanup_offline_riders(redis)
+
+
+@celery_app.task(name="tomato.riders.cleanup")
+def cleanup_riders_task() -> None:
+    asyncio.run(run_rider_cleanup())

@@ -1,12 +1,17 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 from uuid import uuid4
 
 import pytest
 
 from app.modules.dispatch.services import OfferExpirationResult
 from app.workers import tasks
-from app.workers.celery_app import DISPATCH_ORDER_TASK, EXPIRE_OFFER_TASK, celery_app
+from app.workers.celery_app import (
+    DISPATCH_ORDER_TASK,
+    EXPIRE_OFFER_TASK,
+    RECONCILE_DISPATCH_TASK,
+    celery_app,
+)
 
 
 def test_celery_registers_dispatch_expiration_and_ping_tasks() -> None:
@@ -17,6 +22,28 @@ def test_celery_registers_dispatch_expiration_and_ping_tasks() -> None:
     assert celery_app.tasks["tomato.worker.ping"].apply().get() == "pong"
     assert celery_app.conf.task_serializer == "json"
     assert celery_app.conf.include == ["app.workers.tasks"]
+
+
+def test_reconciliation_routes_ready_orders_and_expired_offers_to_their_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offer_id, order_id = uuid4(), uuid4()
+    collect = AsyncMock(return_value=([offer_id], [order_id]))
+    publish = Mock()
+    monkeypatch.setattr(tasks, "collect_reconciliation_work", collect)
+    monkeypatch.setattr(celery_app, "send_task", publish)
+
+    celery_app.tasks[RECONCILE_DISPATCH_TASK].apply(throw=True)
+
+    assert (
+        celery_app.conf.beat_schedule["reconcile-dispatch"]["task"]
+        == RECONCILE_DISPATCH_TASK
+    )
+    collect.assert_awaited_once_with()
+    assert publish.call_args_list == [
+        call(EXPIRE_OFFER_TASK, args=[str(offer_id)]),
+        call(DISPATCH_ORDER_TASK, args=[str(order_id)]),
+    ]
 
 
 @pytest.mark.parametrize("offer_found", [True, False])

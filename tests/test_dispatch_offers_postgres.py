@@ -2,6 +2,7 @@ import asyncio
 import os
 import sys
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -43,10 +44,12 @@ from app.modules.riders.models import Rider
 from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import (
     RIDERS_GEO_KEY,
+    cleanup_offline_riders,
     find_nearby_available_riders,
     rider_heartbeat_key,
     store_rider_locations,
 )
+from app.workers import tasks
 from app.workers.celery_app import DISPATCH_ORDER_TASK
 
 
@@ -1341,3 +1344,49 @@ async def test_invalid_terminal_status_transition_does_not_release_capacity(
     assert (rider.active_orders, rider.reserved_slots) == (
         (1, 0) if assigned else (0, 1)
     )
+
+
+async def test_reconciliation_finds_due_offers_and_ready_orders_without_offers(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @asynccontextmanager
+    async def fixture_sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+        yield scenario.sessions
+
+    monkeypatch.setattr(tasks, "worker_sessions", fixture_sessions)
+    async with scenario.sessions() as db:
+        offer = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+
+    expired_offers, ready_orders = await tasks.collect_reconciliation_work()
+    assert offer.id not in expired_offers
+    assert scenario.first_order not in ready_orders
+    assert scenario.second_order in ready_orders
+
+    async with scenario.sessions.begin() as db:
+        pending = await db.get_one(DispatchOffer, offer.id)
+        second = await db.get_one(Order, scenario.second_order)
+        now = datetime.now(UTC)
+        pending.created_at = now - timedelta(seconds=31)
+        pending.expires_at = now - timedelta(seconds=1)
+        second.rider_id = scenario.second_rider
+
+    expired_offers, ready_orders = await tasks.collect_reconciliation_work()
+    assert offer.id in expired_offers
+    assert scenario.first_order not in ready_orders
+    assert scenario.second_order not in ready_orders
+
+
+async def test_geo_cleanup_removes_offline_rider_and_keeps_online_rider(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    await dispatch_redis.delete(rider_heartbeat_key(scenario.first_rider))
+
+    await cleanup_offline_riders(dispatch_redis)
+
+    offline, online = await dispatch_redis.geopos(
+        RIDERS_GEO_KEY, str(scenario.first_rider), str(scenario.second_rider)
+    )
+    assert offline is None
+    assert online is not None

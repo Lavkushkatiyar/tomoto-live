@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     jwt_expiration_minutes: int = Field(default=60, gt=0)
     enable_eval_hooks: bool = False
     payment_webhook_secret: SecretStr | None = None
+    dispatch_retry_interval_seconds: int = Field(default=5, gt=0)
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
