@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     jwt_expiration_minutes: int = Field(default=60, gt=0)
     enable_eval_hooks: bool = False
     payment_webhook_secret: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str | None = None
+    openrouter_timeout_seconds: float = Field(
+        default=10,
+        gt=0,
+        allow_inf_nan=False,
+    )
     dispatch_retry_interval_seconds: int = Field(default=5, gt=0)
     dispatch_cycle_cooldown_seconds: int = Field(default=30, gt=0)
     eta_average_speed_kmh: float = Field(default=20.0, gt=0)
