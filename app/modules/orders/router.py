@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Header, status
 from kombu.exceptions import OperationalError
 from starlette.concurrency import run_in_threadpool
 
+from app.core.redis import RedisClient
 from app.modules.auth.dependencies import (
     CurrentUser,
     DatabaseSession,
@@ -21,6 +22,8 @@ from app.modules.orders.schemas import (
     OrderStatusUpdateRequest,
 )
 from app.modules.orders.service import create_order, get_order, update_order_status
+from app.modules.tracking.enums import TrackingEventType
+from app.modules.tracking.events import publish_tracking_event
 from app.workers.celery_app import DISPATCH_ORDER_TASK, celery_app
 
 logger = logging.getLogger(__name__)
@@ -90,6 +93,7 @@ async def change_order_status(
     request: OrderStatusUpdateRequest,
     user: CurrentUser,
     db: DatabaseSession,
+    redis: RedisClient,
 ) -> OrderDetailResponse:
     response = await update_order_status(
         db=db,
@@ -111,5 +115,19 @@ async def change_order_status(
                 "Failed to enqueue dispatch for order %s",
                 order_id,
             )
+    event = (
+        TrackingEventType.ORDER_COMPLETED
+        if response.status
+        in {
+            OrderStatus.DELIVERED,
+            OrderStatus.CANCELLED,
+        }
+        else TrackingEventType.STATUS_UPDATED
+    )
 
+    await publish_tracking_event(
+        redis,
+        order_id,
+        event,
+    )
     return response

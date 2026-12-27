@@ -13,8 +13,9 @@ from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.auth.security import create_access_token
 from app.modules.orders.enums import OrderStatus, PaymentStatus
-from app.modules.orders.router import router
-from app.modules.orders.schemas import OrderResponse
+from app.modules.orders.router import change_order_status, router
+from app.modules.orders.schemas import OrderResponse, OrderStatusUpdateRequest
+from app.modules.tracking.enums import TrackingEventType
 
 
 @pytest.fixture
@@ -165,3 +166,51 @@ def test_create_order_endpoint_validates_order_payload(
 
     assert response.status_code == 422
     assert create_order.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_event"),
+    [
+        (OrderStatus.ACCEPTED, TrackingEventType.STATUS_UPDATED),
+        (OrderStatus.DELIVERED, TrackingEventType.ORDER_COMPLETED),
+        (OrderStatus.CANCELLED, TrackingEventType.ORDER_COMPLETED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_change_order_status_publishes_matching_tracking_event(
+    monkeypatch: pytest.MonkeyPatch,
+    status: OrderStatus,
+    expected_event: TrackingEventType,
+) -> None:
+    order_id = uuid4()
+    user = User(
+        id=uuid4(),
+        email="operator@example.com",
+        password_hash="unused",
+        role=UserRole.ADMIN,
+        is_active=True,
+    )
+    response = OrderResponse(
+        id=order_id,
+        status=status,
+        total=Decimal("24.50"),
+        payment_status=PaymentStatus.PENDING,
+    )
+    update_status = AsyncMock(return_value=response)
+    publish_event = AsyncMock()
+    redis = AsyncMock()
+    monkeypatch.setattr("app.modules.orders.router.update_order_status", update_status)
+    monkeypatch.setattr(
+        "app.modules.orders.router.publish_tracking_event", publish_event
+    )
+
+    result = await change_order_status(
+        order_id,
+        OrderStatusUpdateRequest(status=status),
+        user,
+        AsyncMock(),
+        redis,
+    )
+
+    assert result is response
+    publish_event.assert_awaited_once_with(redis, order_id, expected_event)
