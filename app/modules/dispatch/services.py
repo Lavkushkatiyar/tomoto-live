@@ -2,15 +2,19 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import status
+from redis.asyncio import Redis
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import APIError
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
 from app.modules.orders.enums import OrderStatus
 from app.modules.orders.models import Order
+from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
+from app.modules.riders.schemas import RiderCoordinates
+from app.modules.riders.service import find_nearby_available_riders
 
 OFFER_TTL_SECONDS = 30
 
@@ -94,3 +98,73 @@ async def create_dispatch_offer(
         await db.flush()
 
         return offer
+
+
+async def dispatch_order(
+    sessions: async_sessionmaker[AsyncSession],
+    redis: Redis,
+    order_id: UUID,
+) -> UUID | None:
+    async with sessions() as db:
+        order = await db.get(Order, order_id)
+
+        if (
+            order is None
+            or order.status != OrderStatus.READY
+            or order.rider_id is not None
+        ):
+            return None
+
+        existing_offer_id = await db.scalar(
+            select(DispatchOffer.id).where(
+                DispatchOffer.order_id == order_id,
+                DispatchOffer.status == OfferStatus.PENDING,
+            )
+        )
+
+        if existing_offer_id is not None:
+            return existing_offer_id
+
+        restaurant = await db.get(
+            Restaurant,
+            order.restaurant_id,
+        )
+
+        if restaurant is None:
+            raise RuntimeError("Order restaurant not found")
+
+        coordinates = RiderCoordinates(
+            lat=restaurant.latitude,
+            lng=restaurant.longitude,
+        )
+
+        riders = await find_nearby_available_riders(
+            db,
+            redis,
+            coordinates,
+        )
+
+        rider_ids = [rider.id for rider in riders]
+
+    for rider_id in rider_ids:
+        try:
+            async with sessions() as db:
+                offer = await create_dispatch_offer(
+                    db=db,
+                    order_id=order_id,
+                    rider_id=rider_id,
+                )
+
+                return offer.id
+
+        except APIError as exc:
+            if exc.code == "ORDER_NOT_DISPATCHABLE":
+                return None
+
+            if exc.code not in {
+                "RIDER_UNAVAILABLE",
+                "RIDER_NOT_FOUND",
+            }:
+                raise
+
+    return None

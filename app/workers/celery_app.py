@@ -8,8 +8,8 @@ celery_app = Celery(
     "tomato_live",
     broker=settings.redis_url,
     backend=settings.redis_url,
+    include=["app.workers.tasks"],
 )
-
 celery_app.conf.update(
     task_serializer="json",
     result_serializer="json",
@@ -18,6 +18,7 @@ celery_app.conf.update(
     enable_utc=True,
     broker_connection_retry_on_startup=True,
     result_expires=300,
+    DISPATCH_ORDER_TASK="tomato.dispatch.order",
 )
 
 
