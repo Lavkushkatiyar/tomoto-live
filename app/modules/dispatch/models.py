@@ -36,6 +36,12 @@ class DispatchOffer(Base):
             "expires_at > created_at",
             name="ck_dispatch_offers_valid_expiration",
         ),
+        Index(
+            "uq_dispatch_offers_accepted_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("status = 'ACCEPTED'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(

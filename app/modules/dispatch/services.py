@@ -10,9 +10,13 @@ from app.core.exceptions import APIError
 from app.modules.auth.models import User
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
-from app.modules.dispatch.schemas import DispatchOfferResponse, RiderOffersResponse
+from app.modules.dispatch.schemas import (
+    DispatchOfferResponse,
+    RiderOffersResponse,
+)
 from app.modules.orders.enums import OrderStatus
 from app.modules.orders.models import Order
+from app.modules.orders.schemas import OrderDetailResponse
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
 from app.modules.riders.schemas import RiderCoordinates
@@ -217,3 +221,113 @@ async def get_rider_offers(
             for offer in offers
         ],
     )
+
+
+async def accept_dispatch_offer(
+    db: AsyncSession,
+    rider_id: UUID,
+    offer_id: UUID,
+    user: User,
+) -> OrderDetailResponse:
+    try:
+        offer = await db.get(DispatchOffer, offer_id)
+
+        if offer is None:
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="OFFER_NOT_FOUND",
+                message="Dispatch offer not found",
+            )
+
+        order = await db.get(
+            Order,
+            offer.order_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        rider = await db.get(
+            Rider,
+            rider_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if rider is None:
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="RIDER_NOT_FOUND",
+                message="Rider not found",
+            )
+
+        if rider.user_id != user.id or offer.rider_id != rider.id:
+            raise APIError(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="FORBIDDEN",
+                message="You cannot accept this offer",
+            )
+
+        if order is None:
+            raise RuntimeError("Offer order not found")
+
+        offer = await db.get(
+            DispatchOffer,
+            offer_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if offer is None:
+            raise RuntimeError("Dispatch offer disappeared")
+
+        if offer.status == OfferStatus.ACCEPTED and order.rider_id == rider.id:
+            response = OrderDetailResponse.model_validate(order)
+            await db.commit()
+            return response
+
+        if offer.status != OfferStatus.PENDING:
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="OFFER_NOT_PENDING",
+                message="Offer is no longer pending",
+            )
+
+        now = datetime.now(UTC)
+
+        if offer.expires_at <= now:
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="OFFER_EXPIRED",
+                message="Offer has expired",
+            )
+
+        if order.status != OrderStatus.READY or order.rider_id is not None:
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="ORDER_NOT_DISPATCHABLE",
+                message="Order cannot be assigned",
+            )
+
+        if rider.reserved_slots < 1:
+            raise RuntimeError("Offer reservation is missing")
+
+        rider.reserved_slots -= 1
+        rider.active_orders += 1
+
+        order.rider_id = rider.id
+
+        offer.status = OfferStatus.ACCEPTED
+        offer.resolved_at = now
+
+        await db.flush()
+        await db.refresh(order)
+
+        response = OrderDetailResponse.model_validate(order)
+
+        await db.commit()
+
+        return response
+
+    except Exception:
+        await db.rollback()
+        raise

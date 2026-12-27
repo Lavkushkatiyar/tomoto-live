@@ -8,7 +8,8 @@ from app.modules.auth.dependencies import DatabaseSession, require_roles
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.dispatch.schemas import RiderOffersResponse
-from app.modules.dispatch.services import get_rider_offers
+from app.modules.dispatch.services import accept_dispatch_offer, get_rider_offers
+from app.modules.orders.schemas import OrderDetailResponse
 from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import update_rider_location
 
@@ -40,5 +41,24 @@ async def retrieve_rider_offers(
     return await get_rider_offers(
         db=db,
         rider_id=rider_id,
+        user=user,
+    )
+
+
+@router.post(
+    "/{rider_id}/offers/{offer_id}/accept",
+    response_model=OrderDetailResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def accept_offer(
+    rider_id: UUID,
+    offer_id: UUID,
+    user: RiderUser,
+    db: DatabaseSession,
+) -> OrderDetailResponse:
+    return await accept_dispatch_offer(
+        db=db,
+        rider_id=rider_id,
+        offer_id=offer_id,
         user=user,
     )
