@@ -28,6 +28,10 @@ celery_app.conf.beat_schedule = {
         "task": RECONCILE_DISPATCH_TASK,
         "schedule": float(settings.dispatch_retry_interval_seconds),
     },
+    "cleanup-offline-riders": {
+        "task": "tomato.riders.cleanup",
+        "schedule": 60.0,
+    },
 }
 
 
