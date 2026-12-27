@@ -12,6 +12,11 @@ from app.modules.dispatch.services import accept_dispatch_offer, get_rider_offer
 from app.modules.orders.schemas import OrderDetailResponse
 from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import update_rider_location
+from app.modules.tracking.enums import TrackingEventType
+from app.modules.tracking.events import (
+    publish_rider_location_events,
+    publish_tracking_event,
+)
 
 router = APIRouter(prefix="/api/riders", tags=["Riders"])
 RiderUser = Annotated[User, Depends(require_roles(UserRole.RIDER))]
@@ -25,7 +30,19 @@ async def report_location(
     db: DatabaseSession,
     redis: RedisClient,
 ) -> None:
-    await update_rider_location(db, redis, rider_id, user, coordinates)
+    await update_rider_location(
+        db,
+        redis,
+        rider_id,
+        user,
+        coordinates,
+    )
+
+    await publish_rider_location_events(
+        db,
+        redis,
+        rider_id,
+    )
 
 
 @router.get(
@@ -55,10 +72,19 @@ async def accept_offer(
     offer_id: UUID,
     user: RiderUser,
     db: DatabaseSession,
+    redis: RedisClient,
 ) -> OrderDetailResponse:
-    return await accept_dispatch_offer(
+    response = await accept_dispatch_offer(
         db=db,
         rider_id=rider_id,
         offer_id=offer_id,
         user=user,
     )
+
+    await publish_tracking_event(
+        redis,
+        response.id,
+        TrackingEventType.RIDER_ASSIGNED,
+    )
+
+    return response

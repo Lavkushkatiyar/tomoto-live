@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -21,12 +22,14 @@ from app.modules.auth.security import create_access_token
 from app.modules.evaluation.schemas import ActorGenerationRequest, Coordinates
 from app.modules.evaluation.service import generate_actors
 from app.modules.riders.models import Rider
+from app.modules.riders.router import accept_offer
 from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import (
     RIDERS_GEO_KEY,
     get_latest_rider_location,
     store_rider_locations,
 )
+from app.modules.tracking.enums import TrackingEventType
 
 BODY = b'{"lat":12.9352,"lng":77.6245}'
 
@@ -60,6 +63,30 @@ def rider_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
 
+async def test_accept_offer_publishes_rider_assigned_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rider_id = uuid4()
+    offer_id = uuid4()
+    user = User(id=uuid4(), role=UserRole.RIDER, is_active=True)
+    response = SimpleNamespace(id=uuid4())
+    accept = AsyncMock(return_value=response)
+    publish = AsyncMock()
+    redis = AsyncMock()
+    monkeypatch.setattr("app.modules.riders.router.accept_dispatch_offer", accept)
+    monkeypatch.setattr("app.modules.riders.router.publish_tracking_event", publish)
+
+    result = await accept_offer(rider_id, offer_id, user, AsyncMock(), redis)
+
+    assert result is response
+    accept.assert_awaited_once()
+    publish.assert_awaited_once_with(
+        redis,
+        response.id,
+        TrackingEventType.RIDER_ASSIGNED,
+    )
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
@@ -89,6 +116,7 @@ async def test_location_endpoint_enforces_rider_ownership(
     rider_id = uuid4()
     rider = Rider(id=rider_id, user_id=uuid4() if case == "other_rider" else user.id)
     db.get.side_effect = [user, None if case == "missing_profile" else rider]
+    db.scalars.return_value = []
     pipeline = redis_mock.pipeline.return_value
     if case == "redis_unavailable":
         pipeline.execute.side_effect = RedisConnectionError("offline")

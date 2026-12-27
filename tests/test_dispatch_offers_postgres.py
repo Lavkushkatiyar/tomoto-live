@@ -584,13 +584,16 @@ async def test_dispatch_returns_no_offer_when_all_nearby_riders_are_offline(
 
 @pytest.fixture
 async def dispatch_client(
-    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch
+    scenario: DispatchScenario,
+    dispatch_redis: Redis,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[AsyncClient]:
     async def session_override() -> AsyncIterator[AsyncSession]:
         async with scenario.sessions() as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, get_db, session_override)
+    monkeypatch.setattr(app.state, "redis", dispatch_redis, raising=False)
     async with AsyncClient(
         transport=ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",

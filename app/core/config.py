@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     payment_webhook_secret: SecretStr | None = None
     dispatch_retry_interval_seconds: int = Field(default=5, gt=0)
     dispatch_cycle_cooldown_seconds: int = Field(default=30, gt=0)
+    eta_average_speed_kmh: float = Field(default=20.0, gt=0)
+    eta_road_factor: float = Field(default=1.3, ge=1)
+    eta_pickup_buffer_seconds: int = Field(default=120, ge=0)
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

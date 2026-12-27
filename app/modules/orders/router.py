@@ -2,10 +2,12 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi.responses import StreamingResponse
 from kombu.exceptions import OperationalError
 from starlette.concurrency import run_in_threadpool
 
+from app.core.redis import RedisClient
 from app.modules.auth.dependencies import (
     CurrentUser,
     DatabaseSession,
@@ -21,6 +23,9 @@ from app.modules.orders.schemas import (
     OrderStatusUpdateRequest,
 )
 from app.modules.orders.service import create_order, get_order, update_order_status
+from app.modules.tracking.enums import TrackingEventType
+from app.modules.tracking.events import publish_tracking_event
+from app.modules.tracking.stream import stream_order_tracking
 from app.workers.celery_app import DISPATCH_ORDER_TASK, celery_app
 
 logger = logging.getLogger(__name__)
@@ -32,6 +37,10 @@ router = APIRouter(
 CustomerUser = Annotated[
     User,
     Depends(require_roles(UserRole.CUSTOMER)),
+]
+TrackingUser = Annotated[
+    User,
+    Depends(require_roles(UserRole.CUSTOMER, UserRole.ADMIN)),
 ]
 IdempotencyKey = Annotated[
     str,
@@ -90,6 +99,7 @@ async def change_order_status(
     request: OrderStatusUpdateRequest,
     user: CurrentUser,
     db: DatabaseSession,
+    redis: RedisClient,
 ) -> OrderDetailResponse:
     response = await update_order_status(
         db=db,
@@ -111,5 +121,52 @@ async def change_order_status(
                 "Failed to enqueue dispatch for order %s",
                 order_id,
             )
+    event = (
+        TrackingEventType.ORDER_COMPLETED
+        if response.status
+        in {
+            OrderStatus.DELIVERED,
+            OrderStatus.CANCELLED,
+        }
+        else TrackingEventType.STATUS_UPDATED
+    )
 
+    await publish_tracking_event(
+        redis,
+        order_id,
+        event,
+    )
     return response
+
+
+@router.get(
+    "/{order_id}/track",
+    response_class=StreamingResponse,
+)
+async def track_order(
+    order_id: UUID,
+    request: Request,
+    customer: TrackingUser,
+    db: DatabaseSession,
+    redis: RedisClient,
+) -> StreamingResponse:
+    await get_order(
+        db=db,
+        order_id=order_id,
+        user=customer,
+    )
+
+    await db.rollback()
+
+    return StreamingResponse(
+        stream_order_tracking(
+            request,
+            redis,
+            order_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
