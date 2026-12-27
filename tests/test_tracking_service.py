@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +13,7 @@ from app.modules.tracking.service import (
     EARTH_RADIUS_KM,
     calculate_order_eta,
     estimate_travel_seconds,
+    get_tracking_snapshot,
     haversine_distance,
 )
 
@@ -57,6 +58,21 @@ def set_eta_settings(monkeypatch: pytest.MonkeyPatch) -> None:
             eta_pickup_buffer_seconds=120,
         ),
     )
+
+
+def mock_tracking_session(
+    monkeypatch: pytest.MonkeyPatch,
+    db: AsyncMock,
+) -> Mock:
+    session_context = MagicMock()
+    session_context.__aenter__ = AsyncMock(return_value=db)
+    session_context.__aexit__ = AsyncMock(return_value=None)
+    session_factory = Mock(return_value=session_context)
+    monkeypatch.setattr(
+        "app.modules.tracking.service.SessionLocal",
+        session_factory,
+    )
+    return session_factory
 
 
 def test_haversine_distance_returns_zero_for_same_coordinates() -> None:
@@ -262,3 +278,136 @@ async def test_calculate_order_eta_raises_when_order_restaurant_is_missing(
         await calculate_order_eta(db, redis, order)
 
     db.get.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_get_tracking_snapshot_includes_rider_location_and_eta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    session_factory = mock_tracking_session(monkeypatch, db)
+    redis = AsyncMock()
+    order = make_order(rider_id=uuid4())
+    location = make_location()
+    db.get.return_value = order
+    latest_location = AsyncMock(return_value=location)
+    calculate_eta = AsyncMock(return_value=240)
+    monkeypatch.setattr(
+        "app.modules.tracking.service.get_latest_rider_location",
+        latest_location,
+    )
+    monkeypatch.setattr(
+        "app.modules.tracking.service.calculate_order_eta",
+        calculate_eta,
+    )
+
+    snapshot = await get_tracking_snapshot(redis, order.id)
+
+    assert snapshot.order_id == order.id
+    assert snapshot.status is order.status
+    assert snapshot.rider_id == order.rider_id
+    assert snapshot.lat == location.lat
+    assert snapshot.lng == location.lng
+    assert snapshot.location_updated_at == location.updated_at
+    assert snapshot.eta_seconds == 240
+    session_factory.assert_called_once_with()
+    db.get.assert_awaited_once_with(Order, order.id)
+    latest_location.assert_awaited_once_with(redis, order.rider_id)
+    calculate_eta.assert_awaited_once_with(db, redis, order)
+
+
+@pytest.mark.parametrize(
+    ("status", "eta_seconds"),
+    [
+        (OrderStatus.DELIVERED, 0),
+        (OrderStatus.CANCELLED, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_tracking_snapshot_omits_location_for_terminal_orders(
+    monkeypatch: pytest.MonkeyPatch,
+    status: OrderStatus,
+    eta_seconds: int | None,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    mock_tracking_session(monkeypatch, db)
+    redis = AsyncMock()
+    order = make_order(status, rider_id=uuid4())
+    db.get.return_value = order
+    latest_location = AsyncMock()
+    calculate_eta = AsyncMock(return_value=eta_seconds)
+    monkeypatch.setattr(
+        "app.modules.tracking.service.get_latest_rider_location",
+        latest_location,
+    )
+    monkeypatch.setattr(
+        "app.modules.tracking.service.calculate_order_eta",
+        calculate_eta,
+    )
+
+    snapshot = await get_tracking_snapshot(redis, order.id)
+
+    assert snapshot.order_id == order.id
+    assert snapshot.status is status
+    assert snapshot.rider_id == order.rider_id
+    assert snapshot.lat is None
+    assert snapshot.lng is None
+    assert snapshot.location_updated_at is None
+    assert snapshot.eta_seconds == eta_seconds
+    latest_location.assert_not_awaited()
+    calculate_eta.assert_awaited_once_with(db, redis, order)
+
+
+@pytest.mark.asyncio
+async def test_get_tracking_snapshot_omits_location_for_unassigned_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    mock_tracking_session(monkeypatch, db)
+    redis = AsyncMock()
+    order = make_order()
+    db.get.return_value = order
+    latest_location = AsyncMock()
+    monkeypatch.setattr(
+        "app.modules.tracking.service.get_latest_rider_location",
+        latest_location,
+    )
+    monkeypatch.setattr(
+        "app.modules.tracking.service.calculate_order_eta",
+        AsyncMock(return_value=None),
+    )
+
+    snapshot = await get_tracking_snapshot(redis, order.id)
+
+    assert snapshot.rider_id is None
+    assert snapshot.lat is None
+    assert snapshot.lng is None
+    assert snapshot.location_updated_at is None
+    assert snapshot.eta_seconds is None
+    latest_location.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_tracking_snapshot_raises_when_order_does_not_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    mock_tracking_session(monkeypatch, db)
+    redis = AsyncMock()
+    db.get.return_value = None
+    latest_location = AsyncMock()
+    calculate_eta = AsyncMock()
+    monkeypatch.setattr(
+        "app.modules.tracking.service.get_latest_rider_location",
+        latest_location,
+    )
+    monkeypatch.setattr(
+        "app.modules.tracking.service.calculate_order_eta",
+        calculate_eta,
+    )
+
+    with pytest.raises(RuntimeError, match="Tracking order not found"):
+        await get_tracking_snapshot(redis, uuid4())
+
+    latest_location.assert_not_awaited()
+    calculate_eta.assert_not_awaited()

@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from math import asin, ceil, cos, radians, sin, sqrt
+from uuid import UUID
 
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.db.session import SessionLocal
 from app.modules.orders.enums import OrderStatus
 from app.modules.orders.models import Order
 from app.modules.restaurants.models import Restaurant
@@ -13,6 +15,12 @@ from app.modules.riders.service import (
     get_latest_rider_location,
     rider_heartbeat_key,
 )
+from app.modules.tracking.schemas import TrackingSnapshot
+
+TERMINAL_STATUSES = {
+    OrderStatus.DELIVERED,
+    OrderStatus.CANCELLED,
+}
 
 EARTH_RADIUS_KM = 6371.0
 
@@ -105,3 +113,38 @@ async def calculate_order_eta(
         estimate_travel_seconds(pickup_distance + delivery_distance)
         + get_settings().eta_pickup_buffer_seconds
     )
+
+
+async def get_tracking_snapshot(
+    redis: Redis,
+    order_id: UUID,
+) -> TrackingSnapshot:
+    async with SessionLocal() as db:
+        order = await db.get(Order, order_id)
+
+        if order is None:
+            raise RuntimeError("Tracking order not found")
+
+        location = None
+
+        if order.rider_id is not None and order.status not in TERMINAL_STATUSES:
+            location = await get_latest_rider_location(
+                redis,
+                order.rider_id,
+            )
+
+        eta = await calculate_order_eta(
+            db,
+            redis,
+            order,
+        )
+
+        return TrackingSnapshot(
+            order_id=order.id,
+            status=order.status,
+            rider_id=order.rider_id,
+            lat=location.lat if location else None,
+            lng=location.lng if location else None,
+            location_updated_at=(location.updated_at if location else None),
+            eta_seconds=eta,
+        )
