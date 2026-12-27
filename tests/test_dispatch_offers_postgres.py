@@ -36,6 +36,8 @@ from app.modules.dispatch.services import (
 )
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.models import Order
+from app.modules.orders.schemas import OrderStatusUpdateRequest
+from app.modules.orders.service import update_order_status
 from app.modules.restaurants.models import Restaurant
 from app.modules.riders.models import Rider
 from app.modules.riders.schemas import RiderCoordinates
@@ -1127,3 +1129,215 @@ async def test_postgres_rejects_second_accepted_offer_for_the_same_order(
     assert [(offer.status, offer.rider_id) for offer in offers] == [
         (OfferStatus.ACCEPTED, scenario.first_rider)
     ]
+
+
+async def accept_scenario_offer(
+    scenario: DispatchScenario, offer: DispatchOffer
+) -> None:
+    async with scenario.sessions() as db:
+        rider = await db.get_one(User, scenario.first_rider_user)
+        await accept_dispatch_offer(db, scenario.first_rider, offer.id, rider)
+
+
+async def change_scenario_status(
+    db: AsyncSession,
+    scenario: DispatchScenario,
+    status: OrderStatus,
+    *,
+    by_rider: bool = False,
+) -> None:
+    user_id = scenario.first_rider_user if by_rider else scenario.restaurant_owner
+    user = await db.get_one(User, user_id)
+    await update_order_status(
+        db, scenario.first_order, user, OrderStatusUpdateRequest(status=status)
+    )
+
+
+@pytest.mark.parametrize("final_status", [OrderStatus.DELIVERED, OrderStatus.CANCELLED])
+async def test_assigned_order_releases_active_capacity_once_on_terminal_transition(
+    scenario: DispatchScenario, final_status: OrderStatus
+) -> None:
+    async with scenario.sessions.begin() as db:
+        rider = await db.get_one(Rider, scenario.first_rider)
+        rider.capacity = 2
+
+    async with scenario.sessions() as db:
+        first = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+        second = await create_dispatch_offer(
+            db, scenario.second_order, scenario.first_rider
+        )
+    await accept_scenario_offer(scenario, first)
+    await accept_scenario_offer(scenario, second)
+
+    by_rider = final_status is OrderStatus.DELIVERED
+    async with scenario.sessions() as db, scenario.sessions() as stale_session:
+        if by_rider:
+            await change_scenario_status(
+                db, scenario, OrderStatus.PICKED_UP, by_rider=True
+            )
+        stale_order = await stale_session.get_one(Order, scenario.first_order)
+        await stale_session.commit()
+        assert stale_order.status is not final_status
+        await change_scenario_status(db, scenario, final_status, by_rider=by_rider)
+        with pytest.raises(APIError) as repeated:
+            await change_scenario_status(
+                stale_session, scenario, final_status, by_rider=by_rider
+            )
+        assert repeated.value.code == "INVALID_STATUS_TRANSITION"
+
+    saved, order, rider = await read_expiration_state(scenario, first.id)
+    assert order.status is final_status
+    assert order.rider_id == rider.id
+    assert saved.status is OfferStatus.ACCEPTED
+    assert (rider.active_orders, rider.reserved_slots) == (1, 0)
+
+    async with scenario.sessions() as db:
+        unrelated = await db.get_one(Order, scenario.second_order)
+        assert unrelated.status is OrderStatus.READY
+        assert unrelated.rider_id == rider.id
+
+
+async def test_cancellation_releases_only_the_pending_reservation_for_that_order(
+    scenario: DispatchScenario,
+) -> None:
+    async with scenario.sessions.begin() as db:
+        rider = await db.get_one(Rider, scenario.first_rider)
+        rider.capacity = 2
+
+    async with scenario.sessions() as db:
+        first = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+        second = await create_dispatch_offer(
+            db, scenario.second_order, scenario.first_rider
+        )
+        first_id, second_id = first.id, second.id
+        await change_scenario_status(db, scenario, OrderStatus.CANCELLED)
+        with pytest.raises(APIError) as repeated:
+            await change_scenario_status(db, scenario, OrderStatus.CANCELLED)
+        assert repeated.value.code == "INVALID_STATUS_TRANSITION"
+
+    saved, order, rider = await read_expiration_state(scenario, first_id)
+    assert order.status is OrderStatus.CANCELLED
+    assert order.rider_id is None
+    assert saved.status is OfferStatus.CANCELLED
+    assert saved.resolved_at is not None
+    assert (rider.active_orders, rider.reserved_slots) == (0, 1)
+    async with scenario.sessions() as db:
+        assert (
+            await db.get_one(DispatchOffer, second_id)
+        ).status is OfferStatus.PENDING
+
+
+async def test_concurrent_cancellation_and_acceptance_preserve_assignment_and_capacity(
+    scenario: DispatchScenario,
+) -> None:
+    async with scenario.sessions() as db:
+        offer = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+    ready = asyncio.Barrier(2)
+
+    async def cancel() -> None:
+        async with scenario.sessions() as db:
+            await ready.wait()
+            await change_scenario_status(db, scenario, OrderStatus.CANCELLED)
+
+    async def accept() -> str | None:
+        async with scenario.sessions() as db:
+            user = await db.get_one(User, scenario.first_rider_user)
+            await ready.wait()
+            try:
+                await accept_dispatch_offer(db, scenario.first_rider, offer.id, user)
+            except APIError as error:
+                assert error.status_code == 409
+                return error.code
+            return None
+
+    async with asyncio.timeout(10):
+        _, acceptance_error = await asyncio.gather(cancel(), accept())
+
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert order.status is OrderStatus.CANCELLED
+    assert saved.resolved_at is not None
+    assert (rider.active_orders, rider.reserved_slots) == (0, 0)
+    if acceptance_error is None:
+        assert saved.status is OfferStatus.ACCEPTED
+        assert order.rider_id == rider.id
+    else:
+        assert acceptance_error == "OFFER_NOT_PENDING"
+        assert saved.status is OfferStatus.CANCELLED
+        assert order.rider_id is None
+
+
+async def test_concurrent_cancellation_and_expiration_release_only_one_slot(
+    scenario: DispatchScenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with scenario.sessions.begin() as db:
+        rider = await db.get_one(Rider, scenario.first_rider)
+        rider.capacity = 2
+
+    offer = await prepare_expiration(scenario, monkeypatch, due=True)
+    async with scenario.sessions() as db:
+        unrelated = await create_dispatch_offer(
+            db, scenario.second_order, scenario.first_rider
+        )
+    ready = asyncio.Barrier(2)
+
+    async def cancel() -> None:
+        async with scenario.sessions() as db:
+            await ready.wait()
+            await change_scenario_status(db, scenario, OrderStatus.CANCELLED)
+
+    async def expire() -> OfferExpirationResult:
+        async with scenario.sessions() as db:
+            await ready.wait()
+            return await expire_dispatch_offer(db, offer.id)
+
+    async with asyncio.timeout(10):
+        _, expiry_result = await asyncio.gather(cancel(), expire())
+
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert order.status is OrderStatus.CANCELLED
+    assert order.rider_id is None
+    assert saved.resolved_at is not None
+    assert (rider.active_orders, rider.reserved_slots) == (0, 1)
+    if saved.status is OfferStatus.EXPIRED:
+        assert expiry_result == OfferExpirationResult(redispatch_order_id=order.id)
+    else:
+        assert saved.status is OfferStatus.CANCELLED
+        assert expiry_result == OfferExpirationResult()
+    async with scenario.sessions() as db:
+        assert (
+            await db.get_one(DispatchOffer, unrelated.id)
+        ).status is OfferStatus.PENDING
+
+
+@pytest.mark.parametrize(
+    "assigned", [False, True], ids=["pending-reservation", "active-assignment"]
+)
+async def test_invalid_terminal_status_transition_does_not_release_capacity(
+    scenario: DispatchScenario, assigned: bool
+) -> None:
+    async with scenario.sessions() as db:
+        offer = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+    if assigned:
+        await accept_scenario_offer(scenario, offer)
+
+    async with scenario.sessions() as db:
+        with pytest.raises(APIError) as error:
+            await change_scenario_status(db, scenario, OrderStatus.DELIVERED)
+        assert error.value.code == "INVALID_STATUS_TRANSITION"
+
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert order.status is OrderStatus.READY
+    assert order.rider_id == (rider.id if assigned else None)
+    assert saved.status is (OfferStatus.ACCEPTED if assigned else OfferStatus.PENDING)
+    assert (rider.active_orders, rider.reserved_slots) == (
+        (1, 0) if assigned else (0, 1)
+    )
