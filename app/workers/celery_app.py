@@ -21,6 +21,7 @@ celery_app.conf.update(
 )
 
 DISPATCH_ORDER_TASK = "tomato.dispatch.order"
+EXPIRE_OFFER_TASK = "tomato.dispatch.expire_offer"
 
 
 @celery_app.task(name="tomato.worker.ping")
