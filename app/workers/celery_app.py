@@ -18,8 +18,9 @@ celery_app.conf.update(
     enable_utc=True,
     broker_connection_retry_on_startup=True,
     result_expires=300,
-    DISPATCH_ORDER_TASK="tomato.dispatch.order",
 )
+
+DISPATCH_ORDER_TASK = "tomato.dispatch.order"
 
 
 @celery_app.task(name="tomato.worker.ping")

@@ -1,7 +1,10 @@
+import logging
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, status
+from kombu.exceptions import OperationalError
+from starlette.concurrency import run_in_threadpool
 
 from app.modules.auth.dependencies import (
     CurrentUser,
@@ -10,6 +13,7 @@ from app.modules.auth.dependencies import (
 )
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
+from app.modules.orders.enums import OrderStatus
 from app.modules.orders.schemas import (
     OrderCreateRequest,
     OrderDetailResponse,
@@ -17,7 +21,9 @@ from app.modules.orders.schemas import (
     OrderStatusUpdateRequest,
 )
 from app.modules.orders.service import create_order, get_order, update_order_status
+from app.workers.celery_app import DISPATCH_ORDER_TASK, celery_app
 
+logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/orders",
     tags=["Orders"],
@@ -85,9 +91,25 @@ async def change_order_status(
     user: CurrentUser,
     db: DatabaseSession,
 ) -> OrderDetailResponse:
-    return await update_order_status(
+    response = await update_order_status(
         db=db,
         order_id=order_id,
         user=user,
         request=request,
     )
+
+    if response.status == OrderStatus.READY:
+        try:
+            await run_in_threadpool(
+                celery_app.send_task,
+                DISPATCH_ORDER_TASK,
+                args=[str(order_id)],
+                retry=False,
+            )
+        except OperationalError:
+            logger.exception(
+                "Failed to enqueue dispatch for order %s",
+                order_id,
+            )
+
+    return response
