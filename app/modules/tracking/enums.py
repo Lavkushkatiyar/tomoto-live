@@ -6,4 +6,5 @@ class TrackingEventType(StrEnum):
     STATUS_UPDATED = "status_updated"
     RIDER_ASSIGNED = "rider_assigned"
     LOCATION_UPDATED = "location_updated"
+    ETA_UPDATED = "eta_updated"
     ORDER_COMPLETED = "order_completed"

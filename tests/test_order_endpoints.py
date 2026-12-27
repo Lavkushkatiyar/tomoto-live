@@ -1,20 +1,27 @@
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from app.core.exceptions import register_exception_handlers
+from app.core.redis import get_redis
 from app.db.session import get_db
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.auth.security import create_access_token
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.router import change_order_status, router
-from app.modules.orders.schemas import OrderResponse, OrderStatusUpdateRequest
+from app.modules.orders.schemas import (
+    OrderDetailResponse,
+    OrderResponse,
+    OrderStatusUpdateRequest,
+)
 from app.modules.tracking.enums import TrackingEventType
 
 
@@ -214,3 +221,72 @@ async def test_change_order_status_publishes_matching_tracking_event(
 
     assert result is response
     publish_event.assert_awaited_once_with(redis, order_id, expected_event)
+
+
+@pytest.mark.parametrize(
+    ("role", "owns_order", "expected_status"),
+    [
+        (UserRole.CUSTOMER, True, 200),
+        (UserRole.CUSTOMER, False, 403),
+        (UserRole.ADMIN, False, 200),
+    ],
+)
+async def test_track_order_checks_ownership_before_streaming(
+    orders_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    role: UserRole,
+    owns_order: bool,
+    expected_status: int,
+) -> None:
+    customer = User(id=uuid4(), role=role, is_active=True)
+    now = datetime.now(UTC)
+    order = OrderDetailResponse(
+        id=uuid4(),
+        customer_id=customer.id if owns_order else uuid4(),
+        restaurant_id=uuid4(),
+        rider_id=None,
+        status=OrderStatus.PLACED,
+        payment_status=PaymentStatus.PENDING,
+        total=Decimal("24.50"),
+        delivery_latitude=12.5,
+        delivery_longitude=77.5,
+        created_at=now,
+        updated_at=now,
+    )
+    db = orders_app.state.db
+    db.get.side_effect = [customer, order]
+    redis = Mock()
+
+    async def override_db() -> AsyncMock:
+        return db
+
+    async def override_redis() -> Mock:
+        return redis
+
+    orders_app.dependency_overrides[get_db] = override_db
+    orders_app.dependency_overrides[get_redis] = override_redis
+
+    async def frames() -> AsyncIterator[str]:
+        db.rollback.assert_awaited_once()
+        yield "event: snapshot\ndata: {}\n\n"
+
+    stream = Mock(side_effect=lambda *_: frames())
+    monkeypatch.setattr("app.modules.orders.router.stream_order_tracking", stream)
+    token = create_access_token(customer.id, customer.role)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=orders_app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            f"/api/orders/{order.id}/track",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.text == "event: snapshot\ndata: {}\n\n"
+        stream.assert_called_once()
+        assert stream.call_args.args[1:] == (redis, order.id)
+    else:
+        stream.assert_not_called()

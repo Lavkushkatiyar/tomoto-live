@@ -2,7 +2,8 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi.responses import StreamingResponse
 from kombu.exceptions import OperationalError
 from starlette.concurrency import run_in_threadpool
 
@@ -24,6 +25,7 @@ from app.modules.orders.schemas import (
 from app.modules.orders.service import create_order, get_order, update_order_status
 from app.modules.tracking.enums import TrackingEventType
 from app.modules.tracking.events import publish_tracking_event
+from app.modules.tracking.stream import stream_order_tracking
 from app.workers.celery_app import DISPATCH_ORDER_TASK, celery_app
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,10 @@ router = APIRouter(
 CustomerUser = Annotated[
     User,
     Depends(require_roles(UserRole.CUSTOMER)),
+]
+TrackingUser = Annotated[
+    User,
+    Depends(require_roles(UserRole.CUSTOMER, UserRole.ADMIN)),
 ]
 IdempotencyKey = Annotated[
     str,
@@ -131,3 +137,36 @@ async def change_order_status(
         event,
     )
     return response
+
+
+@router.get(
+    "/{order_id}/track",
+    response_class=StreamingResponse,
+)
+async def track_order(
+    order_id: UUID,
+    request: Request,
+    customer: TrackingUser,
+    db: DatabaseSession,
+    redis: RedisClient,
+) -> StreamingResponse:
+    await get_order(
+        db=db,
+        order_id=order_id,
+        user=customer,
+    )
+
+    await db.rollback()
+
+    return StreamingResponse(
+        stream_order_tracking(
+            request,
+            redis,
+            order_id,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
