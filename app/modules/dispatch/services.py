@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -23,6 +24,12 @@ from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import find_nearby_available_riders
 
 OFFER_TTL_SECONDS = 30
+
+
+@dataclass(frozen=True, slots=True)
+class OfferExpirationResult:
+    redispatch_order_id: UUID | None = None
+    retry_at: datetime | None = None
 
 
 async def create_dispatch_offer(
@@ -150,7 +157,15 @@ async def dispatch_order(
             coordinates,
         )
 
-        rider_ids = [rider.id for rider in riders]
+        expired_rider_ids = set(
+            await db.scalars(
+                select(DispatchOffer.rider_id).where(
+                    DispatchOffer.order_id == order_id,
+                    DispatchOffer.status == OfferStatus.EXPIRED,
+                )
+            )
+        )
+        rider_ids = [rider.id for rider in riders if rider.id not in expired_rider_ids]
 
     for rider_id in rider_ids:
         try:
@@ -331,3 +346,63 @@ async def accept_dispatch_offer(
     except Exception:
         await db.rollback()
         raise
+
+
+async def expire_dispatch_offer(
+    db: AsyncSession,
+    offer_id: UUID,
+) -> OfferExpirationResult:
+    async with db.begin():
+        offer = await db.get(DispatchOffer, offer_id)
+
+        if offer is None:
+            return OfferExpirationResult()
+
+        order = await db.get(
+            Order,
+            offer.order_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        rider = await db.get(
+            Rider,
+            offer.rider_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        offer = await db.get(
+            DispatchOffer,
+            offer_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if offer is None or offer.status != OfferStatus.PENDING:
+            return OfferExpirationResult()
+
+        now = datetime.now(UTC)
+
+        if offer.expires_at > now:
+            return OfferExpirationResult(
+                retry_at=offer.expires_at,
+            )
+
+        if rider is None or order is None:
+            raise RuntimeError("Offer references missing resources")
+
+        if rider.reserved_slots < 1:
+            raise RuntimeError("Offer reservation is missing")
+
+        offer.status = OfferStatus.EXPIRED
+        offer.resolved_at = now
+
+        rider.reserved_slots -= 1
+
+        if order.status == OrderStatus.READY and order.rider_id is None:
+            return OfferExpirationResult(
+                redispatch_order_id=order.id,
+            )
+
+        return OfferExpirationResult()

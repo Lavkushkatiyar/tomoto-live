@@ -459,6 +459,7 @@ async def test_dispatch_migration_repairs_old_downgrade_and_round_trips() -> Non
                 )
                 assert tuple(result.one()) == (None, None)
             await migrate("upgrade", revision)
+            await migrate("upgrade", "head")
             await migrate("check")
         finally:
             async with engine.begin() as connection:
