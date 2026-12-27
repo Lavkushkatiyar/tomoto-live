@@ -9,7 +9,7 @@ Start the [local stack](../README.md#run-locally) or use an isolated evaluation 
 | Time | Show | Explain |
 |---|---|---|
 | 0:00–0:25 | Swagger and readiness | A customer pays, a restaurant prepares the order and one eligible rider delivers it. Retries must preserve the assignment and capacity limits. |
-| 0:25–1:00 | [Runtime diagram](ARCHITECTURE.md#runtime-boundaries) and [task schedule](../app/workers/celery_app.py) | PostgreSQL owns business state. Redis holds live rider positions and carries queue and stream notifications. Beat schedules recovery work. |
+| 0:25–1:00 | [Runtime diagram](../ARCHITECTURE.md#runtime-boundaries) and [task schedule](../app/workers/celery_app.py) | PostgreSQL owns business state. Redis holds live rider positions and carries queue and stream notifications. Beat schedules recovery work. |
 | 1:00–1:55 | Demo steps 1–3. Show PLACED and PENDING, repeat step 2 with the same key, then sign and submit payment. | Compare order IDs. The payment changes to SUCCEEDED while the order remains PLACED. Show [validate_transition](../app/modules/orders/state_machine.py) and its payment gate. |
 | 1:55–2:35 | Explain [find_nearby_available_riders](../app/modules/riders/service.py), then run step 4 at the end of this segment. | Refresh the rider heartbeat, mark ACCEPTED then READY and point out the dispatch task in worker logs. The customer stream is already open. |
 | 2:35–3:15 | Immediately run step 5. Show the assigned rider ID and [accept_dispatch_offer](../app/modules/dispatch/services.py). | Acceptance consumes one reservation. The order remains READY until pickup. Explain the deadline check under lock. |
