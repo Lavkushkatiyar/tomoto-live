@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     enable_eval_hooks: bool = False
     payment_webhook_secret: SecretStr | None = None
     dispatch_retry_interval_seconds: int = Field(default=5, gt=0)
+    dispatch_cycle_cooldown_seconds: int = Field(default=30, gt=0)
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

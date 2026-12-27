@@ -5,13 +5,13 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from redis.asyncio import Redis
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
-from sqlalchemy.sql import select
 
 from app.core.config import get_settings
 from app.modules.dispatch.enums import OfferStatus
@@ -131,11 +131,12 @@ async def collect_reconciliation_work() -> tuple[
     list[UUID],
     list[UUID],
 ]:
+    now = datetime.now(UTC)
     async with worker_sessions() as sessions, sessions() as db:
         expired_offer_ids = await db.scalars(
             select(DispatchOffer.id).where(
                 DispatchOffer.status == OfferStatus.PENDING,
-                DispatchOffer.expires_at <= datetime.now(UTC),
+                DispatchOffer.expires_at <= now,
             )
         )
 
@@ -152,6 +153,7 @@ async def collect_reconciliation_work() -> tuple[
             select(Order.id).where(
                 Order.status == OrderStatus.READY,
                 Order.rider_id.is_(None),
+                or_(Order.dispatch_retry_at.is_(None), Order.dispatch_retry_at <= now),
                 ~pending_offer_exists,
             )
         )

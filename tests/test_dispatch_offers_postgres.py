@@ -20,12 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import ORMExecuteState, Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from app.core.config import Settings
 from app.core.exceptions import APIError
 from app.db.session import get_db
 from app.main import app
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
 from app.modules.auth.security import create_access_token
+from app.modules.dispatch import services as dispatch_services
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
 from app.modules.dispatch.services import (
@@ -50,7 +52,7 @@ from app.modules.riders.service import (
     store_rider_locations,
 )
 from app.workers import tasks
-from app.workers.celery_app import DISPATCH_ORDER_TASK
+from app.workers.celery_app import DISPATCH_ORDER_TASK, RECONCILE_DISPATCH_TASK
 
 
 @dataclass(frozen=True)
@@ -471,6 +473,8 @@ async def test_dispatch_migration_repairs_old_downgrade_and_round_trips() -> Non
                 )
                 assert tuple(result.one()) == (None, None)
             await migrate("upgrade", revision)
+            await migrate("upgrade", "57f1d0d65923")
+            await migrate("downgrade", "3d8c109ff030")
             await migrate("upgrade", "head")
             await migrate("check")
         finally:
@@ -756,21 +760,34 @@ async def test_rider_offers_returns_only_valid_pending_offers_in_evaluator_forma
     assert response.json() == {"offers": []}
 
 
-async def test_real_celery_worker_expires_offer_and_redispatches_to_next_rider(
-    scenario: DispatchScenario, dispatch_redis: Redis
+@pytest.mark.parametrize(
+    "restart_cycle", [False, True], ids=["next-rider", "next-cycle"]
+)
+async def test_real_celery_worker_redispatches_after_expiration_or_cooldown(
+    scenario: DispatchScenario, dispatch_redis: Redis, restart_cycle: bool
 ) -> None:
     database_url = os.environ["TEST_DISPATCH_DATABASE_URL"]
     redis_url = os.environ["TEST_RIDER_REDIS_URL"]
     queue = f"dispatch-verification-{uuid4()}"
     producer = Celery("dispatch_verification", broker=redis_url, backend=redis_url)
-    async with scenario.sessions() as db:
-        original = await create_dispatch_offer(
-            db, scenario.first_order, scenario.first_rider
-        )
-        async with db.begin():
-            now = datetime.now(UTC)
-            original.created_at = now - timedelta(seconds=31)
-            original.expires_at = now - timedelta(seconds=1)
+    if restart_cycle:
+        await seed_expired_cycle(scenario, scenario.first_rider, scenario.second_rider)
+        async with scenario.sessions.begin() as db:
+            order = await db.get_one(Order, scenario.first_order)
+            order.dispatch_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+            other_order = await db.get_one(Order, scenario.second_order)
+            other_order.status = OrderStatus.CANCELLED
+        expected_result = None
+    else:
+        async with scenario.sessions() as db:
+            original = await create_dispatch_offer(
+                db, scenario.first_order, scenario.first_rider
+            )
+            async with db.begin():
+                now = datetime.now(UTC)
+                original.created_at = now - timedelta(seconds=31)
+                original.expires_at = now - timedelta(seconds=1)
+        expected_result = str(original.id)
 
     worker = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -794,31 +811,38 @@ async def test_real_celery_worker_expires_offer_and_redispatches_to_next_rider(
         stderr=asyncio.subprocess.STDOUT,
     )
 
-    def submit_job() -> str:
+    def submit_job() -> None:
         result = producer.send_task(
-            DISPATCH_ORDER_TASK, args=[str(scenario.first_order)], queue=queue
+            RECONCILE_DISPATCH_TASK if restart_cycle else DISPATCH_ORDER_TASK,
+            args=[] if restart_cycle else [str(scenario.first_order)],
+            queue=queue,
         )
         try:
-            offer_id = result.get(timeout=15)
-            assert isinstance(offer_id, str)
-            return offer_id
+            assert result.get(timeout=15) == expected_result
         finally:
             result.forget()
 
     try:
-        offer_id = await asyncio.to_thread(submit_job)
-        assert offer_id == str(original.id)
+        await asyncio.to_thread(submit_job)
+        expected_count = 3 if restart_cycle else 2
         async with asyncio.timeout(15):
             while True:
                 offers, reservations = await persisted_state(scenario)
-                if len(offers) == 2:
+                if len(offers) == expected_count:
                     break
                 await asyncio.sleep(0.1)
-        by_rider = {offer.rider_id: offer for offer in offers}
-        assert by_rider[scenario.first_rider].status is OfferStatus.EXPIRED
-        assert by_rider[scenario.second_rider].status is OfferStatus.PENDING
-        assert by_rider[scenario.second_rider].order_id == scenario.first_order
-        assert reservations == {scenario.first_rider: 0, scenario.second_rider: 1}
+        pending = [offer for offer in offers if offer.status is OfferStatus.PENDING]
+        expected_rider = (
+            scenario.first_rider if restart_cycle else scenario.second_rider
+        )
+        assert [
+            (offer.rider_id, offer.order_id, offer.dispatch_cycle) for offer in pending
+        ] == [(expected_rider, scenario.first_order, 2 if restart_cycle else 1)]
+        assert (
+            sum(offer.status is OfferStatus.EXPIRED for offer in offers)
+            == expected_count - 1
+        )
+        assert reservations[expected_rider] == sum(reservations.values()) == 1
     finally:
         if worker.returncode is None:
             worker.terminate()
@@ -1370,12 +1394,19 @@ async def test_reconciliation_finds_due_offers_and_ready_orders_without_offers(
         now = datetime.now(UTC)
         pending.created_at = now - timedelta(seconds=31)
         pending.expires_at = now - timedelta(seconds=1)
-        second.rider_id = scenario.second_rider
+        second.dispatch_retry_at = now + timedelta(seconds=30)
 
     expired_offers, ready_orders = await tasks.collect_reconciliation_work()
     assert offer.id in expired_offers
     assert scenario.first_order not in ready_orders
     assert scenario.second_order not in ready_orders
+
+    async with scenario.sessions.begin() as db:
+        second = await db.get_one(Order, scenario.second_order)
+        second.dispatch_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    _, ready_orders = await tasks.collect_reconciliation_work()
+    assert scenario.second_order in ready_orders
 
 
 async def test_geo_cleanup_removes_offline_rider_and_keeps_online_rider(
@@ -1390,3 +1421,205 @@ async def test_geo_cleanup_removes_offline_rider_and_keeps_online_rider(
     )
     assert offline is None
     assert online is not None
+
+
+async def seed_expired_cycle(scenario: DispatchScenario, *rider_ids: UUID) -> None:
+    now = datetime.now(UTC)
+    async with scenario.sessions.begin() as db:
+        db.add_all(
+            [
+                DispatchOffer(
+                    order_id=scenario.first_order,
+                    rider_id=rider_id,
+                    dispatch_cycle=1,
+                    status=OfferStatus.EXPIRED,
+                    created_at=now - timedelta(seconds=31),
+                    expires_at=now - timedelta(seconds=1),
+                    resolved_at=now,
+                )
+                for rider_id in rider_ids
+            ]
+        )
+
+
+async def read_dispatch_cycle(
+    scenario: DispatchScenario,
+) -> tuple[int, datetime | None]:
+    async with scenario.sessions() as db:
+        order = await db.get_one(Order, scenario.first_order)
+        return order.dispatch_cycle, order.dispatch_retry_at
+
+
+async def test_stale_candidate_cannot_reserve_capacity_in_locked_offer_creation(
+    scenario: DispatchScenario,
+) -> None:
+    await seed_expired_cycle(scenario, scenario.first_rider)
+    async with scenario.sessions() as db:
+        with pytest.raises(APIError) as stale:
+            await create_dispatch_offer(db, scenario.first_order, scenario.first_rider)
+        assert stale.value.code == "RIDER_OFFER_EXPIRED_IN_CYCLE"
+
+    offers, reservations = await persisted_state(scenario)
+    assert [offer.status for offer in offers] == [OfferStatus.EXPIRED]
+    assert reservations == {scenario.first_rider: 0, scenario.second_rider: 0}
+
+
+async def test_dispatch_skips_expired_rider_in_current_cycle(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    await seed_expired_cycle(scenario, scenario.first_rider)
+
+    chosen_id = await dispatch_order(
+        scenario.sessions, dispatch_redis, scenario.first_order
+    )
+
+    offers, reservations = await persisted_state(scenario)
+    pending = [offer for offer in offers if offer.status is OfferStatus.PENDING]
+    assert [(offer.id, offer.rider_id, offer.dispatch_cycle) for offer in pending] == [
+        (chosen_id, scenario.second_rider, 1)
+    ]
+    assert await read_dispatch_cycle(scenario) == (1, None)
+    assert reservations == {scenario.first_rider: 0, scenario.second_rider: 1}
+
+
+async def test_stale_discovery_result_falls_back_to_next_eligible_rider(
+    scenario: DispatchScenario, dispatch_redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[UUID] = []
+
+    async def create_after_discovery(
+        db: AsyncSession, order_id: UUID, rider_id: UUID
+    ) -> DispatchOffer:
+        attempts.append(rider_id)
+        if rider_id == scenario.first_rider:
+            async with scenario.sessions() as competing_db:
+                competing = await create_dispatch_offer(
+                    competing_db, order_id, rider_id
+                )
+                async with competing_db.begin():
+                    now = datetime.now(UTC)
+                    competing.created_at = now - timedelta(seconds=31)
+                    competing.expires_at = now - timedelta(seconds=1)
+                await expire_dispatch_offer(competing_db, competing.id)
+        return await create_dispatch_offer(db, order_id, rider_id)
+
+    monkeypatch.setattr(
+        dispatch_services, "create_dispatch_offer", create_after_discovery
+    )
+    chosen_id = await dispatch_order(
+        scenario.sessions, dispatch_redis, scenario.first_order
+    )
+
+    assert attempts == [scenario.first_rider, scenario.second_rider]
+    offers, reservations = await persisted_state(scenario)
+    pending = [offer for offer in offers if offer.status is OfferStatus.PENDING]
+    assert [(offer.id, offer.rider_id) for offer in pending] == [
+        (chosen_id, scenario.second_rider)
+    ]
+    assert reservations == {scenario.first_rider: 0, scenario.second_rider: 1}
+
+
+@pytest.mark.parametrize("cooldown_seconds", [30, 12])
+async def test_dispatch_persists_cooldown_across_worker_restarts_and_reuses_riders(
+    scenario: DispatchScenario,
+    dispatch_redis: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    cooldown_seconds: int,
+) -> None:
+    if cooldown_seconds != 30:
+        monkeypatch.setattr(
+            dispatch_services,
+            "get_settings",
+            lambda: Settings(dispatch_cycle_cooldown_seconds=cooldown_seconds),
+        )
+    await seed_expired_cycle(scenario, scenario.first_rider, scenario.second_rider)
+    start = datetime.now(UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = start
+    monkeypatch.setattr(dispatch_services, "datetime", clock)
+
+    assert (
+        await dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order)
+        is None
+    )
+    cycle, retry_at = await read_dispatch_cycle(scenario)
+    assert cycle == 1
+    assert retry_at is not None
+    assert retry_at == start + timedelta(seconds=cooldown_seconds)
+
+    # A fresh engine and session pool have no memory of the previous worker.
+    restarted_engine = create_async_engine(os.environ["TEST_DISPATCH_DATABASE_URL"])
+    restarted_sessions = async_sessionmaker(restarted_engine, expire_on_commit=False)
+    try:
+        clock.now.return_value = retry_at - timedelta(microseconds=1)
+        assert (
+            await dispatch_order(
+                restarted_sessions, dispatch_redis, scenario.first_order
+            )
+            is None
+        )
+        assert await read_dispatch_cycle(scenario) == (1, retry_at)
+        _, reservations = await persisted_state(scenario)
+        assert reservations == {scenario.first_rider: 0, scenario.second_rider: 0}
+
+        clock.now.return_value = retry_at
+        chosen_id = await dispatch_order(
+            restarted_sessions, dispatch_redis, scenario.first_order
+        )
+    finally:
+        await restarted_engine.dispose()
+
+    assert await read_dispatch_cycle(scenario) == (2, None)
+    offers, reservations = await persisted_state(scenario)
+    historical = [offer for offer in offers if offer.dispatch_cycle == 1]
+    assert len(historical) == 2
+    assert all(offer.status is OfferStatus.EXPIRED for offer in historical)
+    current = [offer for offer in offers if offer.dispatch_cycle == 2]
+    assert [(offer.id, offer.rider_id) for offer in current] == [
+        (chosen_id, scenario.first_rider)
+    ]
+    assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
+
+
+async def test_concurrent_dispatch_workers_start_only_one_new_cycle(
+    scenario: DispatchScenario, dispatch_redis: Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await seed_expired_cycle(scenario, scenario.first_rider, scenario.second_rider)
+    assert (
+        await dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order)
+        is None
+    )
+    _, retry_at = await read_dispatch_cycle(scenario)
+    assert retry_at is not None
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = retry_at
+    monkeypatch.setattr(dispatch_services, "datetime", clock)
+    ready = asyncio.Barrier(2)
+    prepare = dispatch_services.prepare_dispatch_candidates
+
+    async def synchronize_cycle_lock(
+        db: AsyncSession, order_id: UUID, rider_ids: list[UUID]
+    ) -> tuple[UUID | None, list[UUID]]:
+        await ready.wait()
+        return await prepare(db, order_id, rider_ids)
+
+    monkeypatch.setattr(
+        dispatch_services, "prepare_dispatch_candidates", synchronize_cycle_lock
+    )
+    async with asyncio.timeout(10):
+        first_id, second_id = await asyncio.gather(
+            dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order),
+            dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order),
+        )
+
+    assert first_id is not None
+    assert first_id == second_id
+    assert await read_dispatch_cycle(scenario) == (2, None)
+    offers, reservations = await persisted_state(scenario)
+    assert len(offers) == 3
+    assert [
+        (offer.id, offer.dispatch_cycle)
+        for offer in offers
+        if offer.status is OfferStatus.PENDING
+    ] == [(first_id, 2)]
+    assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
