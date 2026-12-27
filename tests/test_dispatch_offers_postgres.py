@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -26,7 +27,13 @@ from app.modules.auth.models import User
 from app.modules.auth.security import create_access_token
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
-from app.modules.dispatch.services import create_dispatch_offer, dispatch_order
+from app.modules.dispatch.services import (
+    OfferExpirationResult,
+    accept_dispatch_offer,
+    create_dispatch_offer,
+    dispatch_order,
+    expire_dispatch_offer,
+)
 from app.modules.orders.enums import OrderStatus, PaymentStatus
 from app.modules.orders.models import Order
 from app.modules.restaurants.models import Restaurant
@@ -744,19 +751,31 @@ async def test_rider_offers_returns_only_valid_pending_offers_in_evaluator_forma
     assert response.json() == {"offers": []}
 
 
-async def test_real_celery_worker_consumes_dispatch_job_and_returns_offer(
+async def test_real_celery_worker_expires_offer_and_redispatches_to_next_rider(
     scenario: DispatchScenario, dispatch_redis: Redis
 ) -> None:
     database_url = os.environ["TEST_DISPATCH_DATABASE_URL"]
     redis_url = os.environ["TEST_RIDER_REDIS_URL"]
     queue = f"dispatch-verification-{uuid4()}"
     producer = Celery("dispatch_verification", broker=redis_url, backend=redis_url)
+    async with scenario.sessions() as db:
+        original = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+        async with db.begin():
+            now = datetime.now(UTC)
+            original.created_at = now - timedelta(seconds=31)
+            original.expires_at = now - timedelta(seconds=1)
+
     worker = await asyncio.create_subprocess_exec(
         sys.executable,
-        "-m",
-        "celery",
-        "-A",
-        "app.workers.celery_app:celery_app",
+        "-c",
+        (
+            "import sys; from app.workers.celery_app import celery_app; "
+            "celery_app.conf.task_default_queue = sys.argv[1]; "
+            "celery_app.worker_main(sys.argv[2:])"
+        ),
+        queue,
         "worker",
         "--pool=solo",
         "--loglevel=WARNING",
@@ -783,11 +802,18 @@ async def test_real_celery_worker_consumes_dispatch_job_and_returns_offer(
 
     try:
         offer_id = await asyncio.to_thread(submit_job)
-        offers, reservations = await persisted_state(scenario)
-        assert [(str(offer.id), offer.rider_id) for offer in offers] == [
-            (offer_id, scenario.first_rider)
-        ]
-        assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
+        assert offer_id == str(original.id)
+        async with asyncio.timeout(15):
+            while True:
+                offers, reservations = await persisted_state(scenario)
+                if len(offers) == 2:
+                    break
+                await asyncio.sleep(0.1)
+        by_rider = {offer.rider_id: offer for offer in offers}
+        assert by_rider[scenario.first_rider].status is OfferStatus.EXPIRED
+        assert by_rider[scenario.second_rider].status is OfferStatus.PENDING
+        assert by_rider[scenario.second_rider].order_id == scenario.first_order
+        assert reservations == {scenario.first_rider: 0, scenario.second_rider: 1}
     finally:
         if worker.returncode is None:
             worker.terminate()
@@ -800,3 +826,304 @@ async def test_real_celery_worker_consumes_dispatch_job_and_returns_offer(
         await asyncio.to_thread(producer.close)
         if output:
             print(output.decode())
+
+
+async def prepare_expiration(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch, *, due: bool
+) -> DispatchOffer:
+    async with scenario.sessions() as db:
+        offer = await create_dispatch_offer(
+            db, scenario.first_order, scenario.first_rider
+        )
+
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = (
+        offer.expires_at if due else offer.expires_at - timedelta(microseconds=1)
+    )
+    monkeypatch.setattr("app.modules.dispatch.services.datetime", clock)
+    return offer
+
+
+async def read_expiration_state(
+    scenario: DispatchScenario, offer_id: UUID
+) -> tuple[DispatchOffer, Order, Rider]:
+    async with scenario.sessions() as db:
+        return (
+            await db.get_one(DispatchOffer, offer_id),
+            await db.get_one(Order, scenario.first_order),
+            await db.get_one(Rider, scenario.first_rider),
+        )
+
+
+@pytest.mark.parametrize("ready", [True, False], ids=["ready-order", "cancelled-order"])
+async def test_expiration_releases_slot_and_only_redispatches_ready_orders(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch, ready: bool
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=True)
+    async with scenario.sessions() as db:
+        if not ready:
+            async with db.begin():
+                order = await db.get_one(Order, scenario.first_order)
+                order.status = OrderStatus.CANCELLED
+        result = await expire_dispatch_offer(db, offer.id)
+
+    assert result == OfferExpirationResult(
+        redispatch_order_id=scenario.first_order if ready else None
+    )
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is OfferStatus.EXPIRED
+    assert saved.resolved_at == offer.expires_at
+    assert order.rider_id is None
+    assert rider.reserved_slots == 0
+    assert rider.active_orders == 0
+
+
+async def test_expiration_before_deadline_returns_retry_without_releasing_slot(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=False)
+    async with scenario.sessions() as db:
+        result = await expire_dispatch_offer(db, offer.id)
+
+    assert result == OfferExpirationResult(retry_at=offer.expires_at)
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is OfferStatus.PENDING
+    assert saved.resolved_at is None
+    assert order.rider_id is None
+    assert rider.reserved_slots == 1
+    assert rider.active_orders == 0
+
+
+@pytest.mark.parametrize("terminal", [OfferStatus.ACCEPTED, OfferStatus.CANCELLED])
+async def test_expiration_leaves_already_resolved_offers_unchanged(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch, terminal: OfferStatus
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=True)
+    original_resolution = offer.expires_at - timedelta(seconds=1)
+    async with scenario.sessions() as db:
+        async with db.begin():
+            saved = await db.get_one(DispatchOffer, offer.id)
+            rider = await db.get_one(Rider, scenario.first_rider)
+            order = await db.get_one(Order, scenario.first_order)
+            saved.status = terminal
+            saved.resolved_at = original_resolution
+            rider.reserved_slots = 0
+            if terminal is OfferStatus.ACCEPTED:
+                rider.active_orders = 1
+                order.rider_id = rider.id
+        result = await expire_dispatch_offer(db, offer.id)
+
+    assert result == OfferExpirationResult()
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is terminal
+    assert saved.resolved_at == original_resolution
+    assert order.rider_id == (rider.id if terminal is OfferStatus.ACCEPTED else None)
+    assert rider.active_orders == int(terminal is OfferStatus.ACCEPTED)
+    assert rider.reserved_slots == 0
+
+
+async def test_concurrent_duplicate_expiration_releases_one_reservation(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=True)
+    barrier = asyncio.Barrier(2)
+
+    async def run_expiration() -> OfferExpirationResult:
+        async with scenario.sessions() as db:
+            await barrier.wait()
+            return await expire_dispatch_offer(db, offer.id)
+
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(run_expiration(), run_expiration())
+
+    assert (
+        results.count(OfferExpirationResult(redispatch_order_id=scenario.first_order))
+        == 1
+    )
+    assert results.count(OfferExpirationResult()) == 1
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is OfferStatus.EXPIRED
+    assert saved.resolved_at == offer.expires_at
+    assert order.rider_id is None
+    assert (rider.reserved_slots, rider.active_orders) == (0, 0)
+
+
+@pytest.mark.parametrize("due", [False, True], ids=["before-deadline", "at-deadline"])
+async def test_concurrent_acceptance_and_expiration_leave_consistent_state(
+    scenario: DispatchScenario, monkeypatch: pytest.MonkeyPatch, due: bool
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=due)
+    barrier = asyncio.Barrier(2)
+
+    async def run_acceptance() -> str | None:
+        async with scenario.sessions() as db:
+            user = await db.get_one(User, scenario.first_rider_user)
+            await barrier.wait()
+            try:
+                await accept_dispatch_offer(db, scenario.first_rider, offer.id, user)
+            except APIError as error:
+                assert error.status_code == 409
+                return error.code
+            return None
+
+    async def run_expiration() -> OfferExpirationResult:
+        async with scenario.sessions() as db:
+            await barrier.wait()
+            return await expire_dispatch_offer(db, offer.id)
+
+    async with asyncio.timeout(10):
+        acceptance_error, result = await asyncio.gather(
+            run_acceptance(), run_expiration()
+        )
+
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert rider.reserved_slots == 0
+    assert saved.resolved_at is not None
+    if due:
+        assert acceptance_error in {"OFFER_EXPIRED", "OFFER_NOT_PENDING"}
+        assert result == OfferExpirationResult(redispatch_order_id=scenario.first_order)
+        assert saved.status is OfferStatus.EXPIRED
+        assert order.rider_id is None
+        assert rider.active_orders == 0
+    else:
+        assert acceptance_error is None
+        assert result in {
+            OfferExpirationResult(),
+            OfferExpirationResult(retry_at=offer.expires_at),
+        }
+        assert saved.status is OfferStatus.ACCEPTED
+        assert order.rider_id == scenario.first_rider
+        assert rider.active_orders == 1
+
+
+async def test_dispatch_excludes_previous_expirations_only_for_the_same_order(
+    scenario: DispatchScenario, dispatch_redis: Redis
+) -> None:
+    now = datetime.now(UTC)
+    async with scenario.sessions.begin() as db:
+        db.add_all(
+            [
+                DispatchOffer(
+                    order_id=scenario.first_order,
+                    rider_id=rider_id,
+                    status=OfferStatus.EXPIRED,
+                    created_at=now - timedelta(seconds=31),
+                    expires_at=now - timedelta(seconds=1),
+                    resolved_at=now,
+                )
+                for rider_id in (scenario.first_rider, scenario.second_rider)
+            ]
+        )
+
+    assert (
+        await dispatch_order(scenario.sessions, dispatch_redis, scenario.first_order)
+        is None
+    )
+    second_offer_id = await dispatch_order(
+        scenario.sessions, dispatch_redis, scenario.second_order
+    )
+
+    assert second_offer_id is not None
+    offers, reservations = await persisted_state(scenario)
+    assert [
+        (offer.id, offer.rider_id)
+        for offer in offers
+        if offer.status == OfferStatus.PENDING
+    ] == [(second_offer_id, scenario.first_rider)]
+    assert reservations == {scenario.first_rider: 1, scenario.second_rider: 0}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("anonymous", 401),
+        ("other_rider", 403),
+        ("wrong_profile", 403),
+        ("missing_offer", 404),
+        ("expired", 409),
+    ],
+)
+async def test_offer_acceptance_rejections_preserve_order_and_reservation(
+    scenario: DispatchScenario,
+    dispatch_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected: int,
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=case == "expired")
+    rider_id = (
+        scenario.second_rider if case == "wrong_profile" else scenario.first_rider
+    )
+    actor = (
+        scenario.second_rider_user
+        if case in {"other_rider", "wrong_profile"}
+        else scenario.first_rider_user
+    )
+    offer_id = uuid4() if case == "missing_offer" else offer.id
+
+    response = await dispatch_client.post(
+        f"/api/riders/{rider_id}/offers/{offer_id}/accept",
+        headers={} if case == "anonymous" else auth_header(actor, UserRole.RIDER),
+    )
+
+    assert response.status_code == expected, response.text
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is OfferStatus.PENDING
+    assert saved.resolved_at is None
+    assert order.rider_id is None
+    assert (rider.reserved_slots, rider.active_orders) == (1, 0)
+
+
+async def test_acceptance_retry_does_not_increment_active_orders_twice(
+    scenario: DispatchScenario,
+    dispatch_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offer = await prepare_expiration(scenario, monkeypatch, due=False)
+    path = f"/api/riders/{scenario.first_rider}/offers/{offer.id}/accept"
+    headers = auth_header(scenario.first_rider_user, UserRole.RIDER)
+    first = await dispatch_client.post(path, headers=headers)
+    second = await dispatch_client.post(path, headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert first.json()["rider_id"] == str(scenario.first_rider)
+    saved, order, rider = await read_expiration_state(scenario, offer.id)
+    assert saved.status is OfferStatus.ACCEPTED
+    assert order.rider_id == scenario.first_rider
+    assert (rider.reserved_slots, rider.active_orders) == (0, 1)
+
+
+async def test_postgres_rejects_second_accepted_offer_for_the_same_order(
+    scenario: DispatchScenario,
+) -> None:
+    now = datetime.now(UTC)
+    async with scenario.sessions() as db:
+        async with db.begin():
+            await db.execute(
+                insert(DispatchOffer).values(
+                    order_id=scenario.first_order,
+                    rider_id=scenario.first_rider,
+                    status=OfferStatus.ACCEPTED,
+                    created_at=now - timedelta(seconds=1),
+                    expires_at=now + timedelta(seconds=29),
+                    resolved_at=now,
+                )
+            )
+        with pytest.raises(IntegrityError, match="uq_dispatch_offers_accepted_order"):
+            async with db.begin():
+                await db.execute(
+                    insert(DispatchOffer).values(
+                        order_id=scenario.first_order,
+                        rider_id=scenario.second_rider,
+                        status=OfferStatus.ACCEPTED,
+                        created_at=now - timedelta(seconds=1),
+                        expires_at=now + timedelta(seconds=29),
+                        resolved_at=now,
+                    )
+                )
+
+    offers, _ = await persisted_state(scenario)
+    assert [(offer.status, offer.rider_id) for offer in offers] == [
+        (OfferStatus.ACCEPTED, scenario.first_rider)
+    ]
