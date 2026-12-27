@@ -7,6 +7,8 @@ from app.core.redis import RedisClient
 from app.modules.auth.dependencies import DatabaseSession, require_roles
 from app.modules.auth.enums import UserRole
 from app.modules.auth.models import User
+from app.modules.dispatch.schemas import RiderOffersResponse
+from app.modules.dispatch.services import get_rider_offers
 from app.modules.riders.schemas import RiderCoordinates
 from app.modules.riders.service import update_rider_location
 
@@ -23,3 +25,20 @@ async def report_location(
     redis: RedisClient,
 ) -> None:
     await update_rider_location(db, redis, rider_id, user, coordinates)
+
+
+@router.get(
+    "/{rider_id}/offers",
+    response_model=RiderOffersResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def retrieve_rider_offers(
+    rider_id: UUID,
+    user: RiderUser,
+    db: DatabaseSession,
+) -> RiderOffersResponse:
+    return await get_rider_offers(
+        db=db,
+        rider_id=rider_id,
+        user=user,
+    )

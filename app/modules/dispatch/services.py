@@ -7,8 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import APIError
+from app.modules.auth.models import User
 from app.modules.dispatch.enums import OfferStatus
 from app.modules.dispatch.models import DispatchOffer
+from app.modules.dispatch.schemas import DispatchOfferResponse, RiderOffersResponse
 from app.modules.orders.enums import OrderStatus
 from app.modules.orders.models import Order
 from app.modules.restaurants.models import Restaurant
@@ -168,3 +170,50 @@ async def dispatch_order(
                 raise
 
     return None
+
+
+async def get_rider_offers(
+    db: AsyncSession,
+    rider_id: UUID,
+    user: User,
+) -> RiderOffersResponse:
+    rider = await db.get(Rider, rider_id)
+
+    if rider is None:
+        raise APIError(
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="RIDER_NOT_FOUND",
+            message="Rider not found",
+        )
+
+    if rider.user_id != user.id:
+        raise APIError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="FORBIDDEN",
+            message="You cannot access this rider's offers",
+        )
+
+    statement = (
+        select(DispatchOffer)
+        .join(Order, Order.id == DispatchOffer.order_id)
+        .where(
+            DispatchOffer.rider_id == rider_id,
+            DispatchOffer.status == OfferStatus.PENDING,
+            DispatchOffer.expires_at > datetime.now(UTC),
+            Order.status == OrderStatus.READY,
+            Order.rider_id.is_(None),
+        )
+        .order_by(DispatchOffer.created_at)
+    )
+
+    offers = await db.scalars(statement)
+
+    return RiderOffersResponse(
+        offers=[
+            DispatchOfferResponse(
+                offer_id=offer.id,
+                order_id=offer.order_id,
+            )
+            for offer in offers
+        ],
+    )
