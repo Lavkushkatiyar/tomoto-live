@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings
@@ -52,6 +53,88 @@ async def test_discovery_returns_empty_when_geo_search_finds_no_candidates(
     assert await find_nearby_available_riders(db, redis_mock, CENTER) == []
 
     redis_mock.pipeline.assert_not_called()
+    db.scalars.assert_not_awaited()
+
+
+async def test_discovery_skips_database_reads_when_every_candidate_is_offline(
+    redis_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.modules.riders.service.get_settings",
+        lambda: Settings(rider_search_batch_size=2),
+    )
+    db = AsyncMock(spec=AsyncSession)
+    rider_ids = [uuid4() for _ in range(3)]
+    redis_mock.geosearch.return_value = [str(rider_id) for rider_id in rider_ids]
+    pipeline = redis_mock.pipeline.return_value
+    pipeline.execute.side_effect = [[0, 0], [0]]
+
+    assert await find_nearby_available_riders(db, redis_mock, CENTER) == []
+
+    assert [call.args for call in pipeline.exists.call_args_list] == [
+        (rider_heartbeat_key(rider_id),) for rider_id in rider_ids
+    ]
+    assert pipeline.execute.await_count == 2
+    db.scalars.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("available", "active", "reserved", "required", "eligible"),
+    [
+        pytest.param(False, 0, 0, 1, False, id="unavailable-with-spare-capacity"),
+        pytest.param(True, 2, 0, 1, False, id="all-slots-active"),
+        pytest.param(True, 0, 2, 1, False, id="all-slots-reserved"),
+        pytest.param(True, 1, 1, 1, False, id="active-and-reserved-fill-capacity"),
+        pytest.param(True, 0, 1, 2, False, id="one-free-slot-but-two-required"),
+        pytest.param(True, 0, 1, 1, True, id="free-capacity-exactly-meets-demand"),
+    ],
+)
+async def test_discovery_checks_availability_and_remaining_capacity(
+    redis_mock: MagicMock,
+    available: bool,
+    active: int,
+    reserved: int,
+    required: int,
+    eligible: bool,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    rider = make_rider(available=available, active=active, reserved=reserved)
+    redis_mock.geosearch.return_value = [str(rider.id)]
+    redis_mock.pipeline.return_value.execute.return_value = [1]
+    db.scalars.return_value = [rider]
+
+    result = await find_nearby_available_riders(
+        db, redis_mock, CENTER, required_capacity=required
+    )
+
+    assert result == ([rider] if eligible else [])
+
+
+async def test_discovery_ignores_online_geo_member_without_a_database_record(
+    redis_mock: MagicMock,
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    redis_mock.geosearch.return_value = [str(uuid4())]
+    redis_mock.pipeline.return_value.execute.return_value = [1]
+    db.scalars.return_value = []
+
+    assert await find_nearby_available_riders(db, redis_mock, CENTER) == []
+
+    db.scalars.assert_awaited_once()
+
+
+@pytest.mark.parametrize("required_capacity", [0, -1])
+async def test_discovery_rejects_nonpositive_capacity_before_accessing_services(
+    redis_mock: MagicMock, required_capacity: int
+) -> None:
+    db = AsyncMock(spec=AsyncSession)
+
+    with pytest.raises(ValueError, match="Required capacity must be at least one"):
+        await find_nearby_available_riders(
+            db, redis_mock, CENTER, required_capacity=required_capacity
+        )
+
+    redis_mock.geosearch.assert_not_awaited()
     db.scalars.assert_not_awaited()
 
 
@@ -111,6 +194,16 @@ async def test_discovery_returns_service_unavailable_on_redis_failure(
     db.scalars.assert_not_awaited()
 
 
+async def test_discovery_propagates_database_errors(redis_mock: MagicMock) -> None:
+    db = AsyncMock(spec=AsyncSession)
+    redis_mock.geosearch.return_value = [str(uuid4())]
+    redis_mock.pipeline.return_value.execute.return_value = [1]
+    db.scalars.side_effect = SQLAlchemyError("Database unavailable")
+
+    with pytest.raises(SQLAlchemyError, match="Database unavailable"):
+        await find_nearby_available_riders(db, redis_mock, CENTER)
+
+
 async def test_discovery_filters_all_candidates_with_real_redis_and_postgres(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -119,9 +212,10 @@ async def test_discovery_filters_all_candidates_with_real_redis_and_postgres(
     if not redis_url or not database_url:
         pytest.skip("Set the disposable PostgreSQL and Redis test URLs")
 
+    settings = Settings(rider_search_radius_km=2, rider_search_batch_size=20)
     monkeypatch.setattr(
         "app.modules.riders.service.get_settings",
-        lambda: Settings(rider_search_radius_km=2, rider_search_batch_size=20),
+        lambda: settings,
     )
     unavailable = [make_rider(available=False) for _ in range(20)]
     offline = make_rider()
@@ -175,6 +269,14 @@ async def test_discovery_filters_all_candidates_with_real_redis_and_postgres(
                     db, redis, CENTER, required_capacity=2
                 )
                 assert [rider.id for rider in result] == [farther.id]
+
+                settings.rider_search_radius_km = 12
+                result = await find_nearby_available_riders(db, redis, CENTER)
+                assert [rider.id for rider in result] == [
+                    nearest.id,
+                    farther.id,
+                    outside.id,
+                ]
             finally:
                 for rider_id, _ in locations:
                     await redis.delete(
