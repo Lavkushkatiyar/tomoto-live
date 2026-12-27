@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
+from app.core.redis import get_redis
 from app.db.session import get_db
 from app.modules.evaluation.router import router
 from app.modules.evaluation.schemas import (
@@ -26,6 +27,7 @@ def evaluation_app() -> Iterator[FastAPI]:
 
     db = AsyncMock(spec=AsyncSession)
     app.state.db = db
+    app.dependency_overrides[get_redis] = lambda: AsyncMock()
     app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_settings] = lambda: Settings(
         enable_eval_hooks=False,

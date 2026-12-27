@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, status
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import APIError
+from app.core.redis import RedisClient
 from app.modules.auth.dependencies import DatabaseSession
 from app.modules.evaluation.schemas import (
     ActorGenerationRequest,
@@ -27,6 +28,7 @@ async def create_actors(
     request: ActorGenerationRequest,
     db: DatabaseSession,
     settings: AppSettings,
+    redis: RedisClient,
 ) -> ActorGenerationResponse:
     if not settings.enable_eval_hooks:
         raise APIError(
@@ -35,4 +37,4 @@ async def create_actors(
             message="Resource not found",
         )
 
-    return await generate_actors(db, request)
+    return await generate_actors(db, request, redis)
