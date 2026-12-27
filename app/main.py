@@ -10,6 +10,7 @@ from app.db.session import SessionLocal
 from app.modules.auth.router import router as auth_router
 from app.modules.evaluation.router import router as evaluation_router
 from app.modules.orders.router import router as orders_router
+from app.modules.payments.router import router as payments_router
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -21,9 +22,9 @@ app = FastAPI(
 register_exception_handlers(app)
 
 app.include_router(auth_router)
-app.include_router(auth_router)
 app.include_router(evaluation_router)
 app.include_router(orders_router)
+app.include_router(payments_router)
 
 
 @app.get("/health", tags=["Health"])
