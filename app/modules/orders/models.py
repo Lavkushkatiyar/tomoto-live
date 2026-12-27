@@ -13,6 +13,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -41,6 +42,7 @@ class Order(Base):
             "idempotency_key",
             name="uq_orders_customer_idempotency_key",
         ),
+        CheckConstraint("dispatch_cycle > 0", name="ck_orders_positive_dispatch_cycle"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -105,6 +107,14 @@ class Order(Base):
     request_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
+    )
+
+    dispatch_cycle: Mapped[int] = mapped_column(
+        server_default=text("1"), nullable=False
+    )
+
+    dispatch_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
     created_at: Mapped[datetime] = mapped_column(

@@ -32,6 +32,16 @@ class DispatchOffer(Base):
             "rider_id",
             "status",
         ),
+        Index(
+            "ix_dispatch_offers_expired_cycle",
+            "order_id",
+            "dispatch_cycle",
+            "rider_id",
+            postgresql_where=text("status = 'EXPIRED'"),
+        ),
+        CheckConstraint(
+            "dispatch_cycle > 0", name="ck_dispatch_offers_positive_dispatch_cycle"
+        ),
         CheckConstraint(
             "expires_at > created_at",
             name="ck_dispatch_offers_valid_expiration",
@@ -67,6 +77,10 @@ class DispatchOffer(Base):
         Enum(OfferStatus, name="offer_status"),
         server_default=OfferStatus.PENDING.value,
         nullable=False,
+    )
+
+    dispatch_cycle: Mapped[int] = mapped_column(
+        server_default=text("1"), nullable=False
     )
 
     created_at: Mapped[datetime] = mapped_column(
