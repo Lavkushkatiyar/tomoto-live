@@ -4,9 +4,10 @@ from uuid import UUID
 
 from fastapi import status
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.config import get_settings
 from app.core.exceptions import APIError
 from app.modules.auth.models import User
 from app.modules.dispatch.enums import OfferStatus
@@ -30,6 +31,14 @@ OFFER_TTL_SECONDS = 30
 class OfferExpirationResult:
     redispatch_order_id: UUID | None = None
     retry_at: datetime | None = None
+
+
+def expired_riders_in_cycle(order: Order) -> Select[UUID]:
+    return select(DispatchOffer.rider_id).where(
+        DispatchOffer.order_id == order.id,
+        DispatchOffer.dispatch_cycle == order.dispatch_cycle,
+        DispatchOffer.status == OfferStatus.EXPIRED,
+    )
 
 
 async def create_dispatch_offer(
@@ -71,6 +80,27 @@ async def create_dispatch_offer(
         if existing_offer is not None:
             return existing_offer
 
+        if order.dispatch_retry_at is not None:
+            # Only dispatch discovery can open a new cycle after exhaustion.
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="DISPATCH_CYCLE_COOLDOWN",
+                message="Dispatch is waiting for its next cycle",
+            )
+
+        if await db.scalar(
+            select(
+                expired_riders_in_cycle(order)
+                .where(DispatchOffer.rider_id == rider_id)
+                .exists()
+            )
+        ):
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="RIDER_OFFER_EXPIRED_IN_CYCLE",
+                message="Rider already let an offer expire in this dispatch cycle",
+            )
+
         rider = await db.get(
             Rider,
             rider_id,
@@ -97,6 +127,7 @@ async def create_dispatch_offer(
         offer = DispatchOffer(
             order_id=order.id,
             rider_id=rider.id,
+            dispatch_cycle=order.dispatch_cycle,
             status=OfferStatus.PENDING,
             created_at=now,
             expires_at=now
@@ -111,6 +142,54 @@ async def create_dispatch_offer(
         await db.flush()
 
         return offer
+
+
+async def prepare_dispatch_candidates(
+    db: AsyncSession, order_id: UUID, rider_ids: list[UUID]
+) -> tuple[UUID | None, list[UUID]]:
+    """Filter a discovery result and update cycle state under the order lock."""
+    async with db.begin():
+        order = await db.get(
+            Order, order_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            order is None
+            or order.status != OrderStatus.READY
+            or order.rider_id is not None
+        ):
+            return None, []
+
+        pending_id = await db.scalar(
+            select(DispatchOffer.id).where(
+                DispatchOffer.order_id == order_id,
+                DispatchOffer.status == OfferStatus.PENDING,
+            )
+        )
+        if pending_id is not None:
+            return pending_id, []
+
+        now = datetime.now(UTC)
+        if order.dispatch_retry_at is not None:
+            if not rider_ids or order.dispatch_retry_at > now:
+                return None, []
+
+            order.dispatch_cycle += 1
+            order.dispatch_retry_at = None
+            return None, rider_ids
+
+        if not rider_ids:
+            return None, []
+
+        expired_ids = set(await db.scalars(expired_riders_in_cycle(order)))
+        eligible_ids = [
+            rider_id for rider_id in rider_ids if rider_id not in expired_ids
+        ]
+        if not eligible_ids:
+            order.dispatch_retry_at = now + timedelta(
+                seconds=get_settings().dispatch_cycle_cooldown_seconds
+            )
+
+        return None, eligible_ids
 
 
 async def dispatch_order(
@@ -138,6 +217,12 @@ async def dispatch_order(
         if existing_offer_id is not None:
             return existing_offer_id
 
+        if (
+            order.dispatch_retry_at is not None
+            and order.dispatch_retry_at > datetime.now(UTC)
+        ):
+            return None
+
         restaurant = await db.get(
             Restaurant,
             order.restaurant_id,
@@ -157,15 +242,18 @@ async def dispatch_order(
             coordinates,
         )
 
-        expired_rider_ids = set(
-            await db.scalars(
-                select(DispatchOffer.rider_id).where(
-                    DispatchOffer.order_id == order_id,
-                    DispatchOffer.status == OfferStatus.EXPIRED,
-                )
-            )
+        rider_ids = [rider.id for rider in riders]
+
+    if not rider_ids:
+        return None
+
+    async with sessions() as db:
+        existing_offer_id, rider_ids = await prepare_dispatch_candidates(
+            db, order_id, rider_ids
         )
-        rider_ids = [rider.id for rider in riders if rider.id not in expired_rider_ids]
+
+    if existing_offer_id is not None:
+        return existing_offer_id
 
     for rider_id in rider_ids:
         try:
@@ -179,12 +267,17 @@ async def dispatch_order(
                 return offer.id
 
         except APIError as exc:
-            if exc.code == "ORDER_NOT_DISPATCHABLE":
+            if exc.code in {
+                "ORDER_NOT_DISPATCHABLE",
+                "ORDER_NOT_FOUND",
+                "DISPATCH_CYCLE_COOLDOWN",
+            }:
                 return None
 
             if exc.code not in {
                 "RIDER_UNAVAILABLE",
                 "RIDER_NOT_FOUND",
+                "RIDER_OFFER_EXPIRED_IN_CYCLE",
             }:
                 raise
 
