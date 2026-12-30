@@ -43,6 +43,16 @@ POSTGRES_DB=tomato_live
 
 ### Start the services
 
+For a small local test with one worker and no periodic dispatch scan, run from the repository root.
+
+```bash
+bash scripts/start-local.sh
+```
+
+Open [Swagger UI on port 8001](http://127.0.0.1:8001/docs). The launcher starts an isolated local PostgreSQL and Redis stack and uses the rule-based support response. It runs without Celery Beat, so sending a test order through the normal Ready transition triggers dispatch on demand. Ctrl+C stops the API and worker. Stop the local database containers with `docker compose --project-name tomato-live-local -f compose.test.yaml stop`.
+
+For a local setup with periodic reconciliation, start the services separately.
+
 ```bash
 docker compose up -d --wait postgres redis
 uv run --locked alembic upgrade head
